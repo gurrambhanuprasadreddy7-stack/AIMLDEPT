@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import csv
 import io
-import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core.auth import require_roles
-from app.core.uploads import read_upload_limited
+from app.core.config import settings
+from app.core.uploads import read_upload_validated
 from app.database.db import db_session, log_audit, rows_to_dicts
+from app.services.alerts import AlertConfigurationError, deliver_alert
 
 router = APIRouter(prefix="/college", tags=["College Workflows"])
 
@@ -113,7 +114,11 @@ async def upload_semester_results_csv(
     user: dict = Depends(require_roles("SUPER_ADMIN", "HOD")),
 ):
     """Upload semester results CSV (roll_number,semester_number,subject_code,subject_name,internal_marks,external_marks,grade,credits,sgpa)."""
-    raw = (await read_upload_limited(file, label="Semester results file")).decode("utf-8-sig")
+    raw = (
+        await read_upload_validated(
+            file, allowed={"csv"}, label="Semester results file"
+        )
+    ).decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(raw))
     required = {"roll_number", "semester_number", "subject_code"}
     headers = {(name or "").strip() for name in (reader.fieldnames or [])}
@@ -183,12 +188,45 @@ def send_sms_or_whatsapp_alert(
     ch = payload.channel.upper()
     if ch not in ("SMS", "WHATSAPP", "EMAIL", "IN_APP"):
         raise HTTPException(status_code=422, detail="Invalid channel.")
-    webhook = os.getenv("ALERT_WEBHOOK_URL", "")
-    status = "WEBHOOK_DISPATCHED" if webhook else "LOGGED_LOCAL"
+    try:
+        delivery = deliver_alert(ch, payload.recipient, payload.message)
+    except AlertConfigurationError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     with db_session() as conn:
         cur = conn.execute(
-            "INSERT INTO alert_dispatches (channel, recipient, message, status) VALUES (?, ?, ?, ?)",
-            (ch, payload.recipient, payload.message, status),
+            "INSERT INTO alert_dispatches "
+            "(channel, recipient, message, status, provider_detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (ch, payload.recipient, payload.message, delivery.status, delivery.detail),
         )
         aid = cur.lastrowid
-    return {"id": aid, "channel": ch, "status": status}
+        log_audit(
+            conn,
+            user["id"],
+            user["role"],
+            "SEND_ALERT",
+            "alert_dispatch",
+            str(aid),
+            {"channel": ch, "status": delivery.status},
+        )
+
+    # Refuse to report a delivery that did not happen. Development keeps the
+    # documented local logging behaviour; production must be honest to callers.
+    if delivery.status in {"LOGGED_LOCAL", "FAILED"} and (
+        settings.ENVIRONMENT == "production"
+    ):
+        raise HTTPException(
+            status_code=503 if delivery.status == "LOGGED_LOCAL" else 502,
+            detail=(
+                delivery.detail
+                if delivery.status == "FAILED"
+                else "Notification delivery is not configured on this deployment."
+            ),
+        )
+    return {
+        "id": aid,
+        "channel": ch,
+        "status": delivery.status,
+        "detail": delivery.detail,
+    }

@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS users (
     -- must set a new password before using any other authenticated endpoint.
     must_change_password INTEGER NOT NULL DEFAULT 0,
     password_changed_at TEXT,
+    -- Incremented when all existing tokens must be invalidated (password
+    -- change, admin reset, or explicit sign-out of every session).
+    token_version INTEGER NOT NULL DEFAULT 0,
     phone TEXT DEFAULT '',
     avatar_url TEXT DEFAULT '',
     last_login_at TEXT,
@@ -561,6 +564,7 @@ CREATE TABLE IF NOT EXISTS alert_dispatches (
     recipient TEXT NOT NULL,
     message TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'LOGGED',
+    provider_detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -709,10 +713,20 @@ def _apply_schema_migrations(conn: sqlite3.Connection) -> None:
         )
     if "password_changed_at" not in user_columns:
         conn.execute("ALTER TABLE users ADD COLUMN password_changed_at TEXT")
+    if "token_version" not in user_columns:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+        )
 
     student_columns = _table_columns(conn, "students")
     if "section" not in student_columns:
         conn.execute("ALTER TABLE students ADD COLUMN section TEXT NOT NULL DEFAULT ''")
+
+    alert_columns = _table_columns(conn, "alert_dispatches")
+    if "provider_detail" not in alert_columns:
+        conn.execute(
+            "ALTER TABLE alert_dispatches ADD COLUMN provider_detail TEXT NOT NULL DEFAULT ''"
+        )
 
     # Case-insensitive uniqueness for usernames. Multiple NULLs remain allowed,
     # so staff accounts without a username are unaffected.

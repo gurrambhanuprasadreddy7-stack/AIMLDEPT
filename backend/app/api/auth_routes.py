@@ -193,8 +193,12 @@ def login(payload: LoginRequest, request: Request, response: Response):
             {"must_change_password": bool(user["must_change_password"])},
             client_ip,
         )
-        access_token = create_token(str(user["id"]), user["role"], "access")
-        refresh_token = create_token(str(user["id"]), user["role"], "refresh")
+        access_token = create_token(
+            str(user["id"]), user["role"], "access", token_version=user["token_version"]
+        )
+        refresh_token = create_token(
+            str(user["id"]), user["role"], "refresh", token_version=user["token_version"]
+        )
 
     if user["must_change_password"]:
         response.headers["X-Password-Change-Required"] = "true"
@@ -224,7 +228,8 @@ def refresh_token(payload: RefreshRequest, response: Response):
         user = row_to_dict(
             conn.execute(
                 """
-                SELECT id, email, username, role, is_active, must_change_password
+                SELECT id, email, username, role, is_active, must_change_password,
+                       token_version
                 FROM users WHERE id = ?
                 """,
                 (user_id,),
@@ -232,12 +237,22 @@ def refresh_token(payload: RefreshRequest, response: Response):
         )
         if not user or not user["is_active"]:
             raise HTTPException(status_code=401, detail="User no longer active.")
+        if int(decoded.get("ver", 0)) != int(user["token_version"]):
+            raise HTTPException(
+                status_code=401,
+                detail="Session has been revoked. Please sign in again.",
+            )
     response.headers["Cache-Control"] = "no-store, max-age=0"
     response.headers["Pragma"] = "no-cache"
     if user["must_change_password"]:
         response.headers["X-Password-Change-Required"] = "true"
     return {
-        "access_token": create_token(str(user["id"]), user["role"], "access"),
+        "access_token": create_token(
+            str(user["id"]), user["role"], "access", token_version=user["token_version"]
+        ),
+        "refresh_token": create_token(
+            str(user["id"]), user["role"], "refresh", token_version=user["token_version"]
+        ),
         "token_type": "bearer",
         "must_change_password": bool(user["must_change_password"]),
         "user": {
@@ -287,7 +302,8 @@ def change_password(
             """
             UPDATE users
             SET password_hash = ?, must_change_password = 0,
-                password_changed_at = ?, updated_at = ?
+                password_changed_at = ?, updated_at = ?,
+                token_version = token_version + 1
             WHERE id = ?
             """,
             (
@@ -296,6 +312,12 @@ def change_password(
                 utc_now(),
                 current_user["id"],
             ),
+        )
+        new_version = int(
+            conn.execute(
+                "SELECT token_version FROM users WHERE id = ?",
+                (current_user["id"],),
+            ).fetchone()[0]
         )
         log_audit(
             conn,
@@ -306,10 +328,16 @@ def change_password(
             str(current_user["id"]),
         )
         access_token = create_token(
-            str(current_user["id"]), current_user["role"], "access"
+            str(current_user["id"]),
+            current_user["role"],
+            "access",
+            token_version=new_version,
         )
         refresh_token = create_token(
-            str(current_user["id"]), current_user["role"], "refresh"
+            str(current_user["id"]),
+            current_user["role"],
+            "refresh",
+            token_version=new_version,
         )
 
     response.headers["Cache-Control"] = "no-store, max-age=0"
@@ -321,4 +349,26 @@ def change_password(
         "refresh_token": refresh_token,
         "token_type": "bearer",
     }
+
+
+@router.post("/logout")
+def logout(response: Response, current_user: dict = Depends(get_current_user)):
+    """Invalidate every access/refresh token issued for this account."""
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE users SET token_version = token_version + 1, updated_at = ? "
+            "WHERE id = ?",
+            (utc_now(), current_user["id"]),
+        )
+        log_audit(
+            conn,
+            current_user["id"],
+            current_user["role"],
+            "LOGOUT_ALL_SESSIONS",
+            "user",
+            str(current_user["id"]),
+        )
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return {"message": "Signed out. All sessions have been revoked."}
 

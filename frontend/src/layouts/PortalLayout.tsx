@@ -21,7 +21,7 @@ export const PortalLayout: React.FC<{ title: string; navItems: NavEntry[] }> = (
   usePageMeta({ title: `${title} — VEMU AI&ML`, description: "Secure VEMU AI&ML academic portal.", noIndex: true });
 
   const handleLogout = () => {
-    logout();
+    void logout();
     navigate("/");
   };
 

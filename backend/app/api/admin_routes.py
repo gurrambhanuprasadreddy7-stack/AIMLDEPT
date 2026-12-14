@@ -18,12 +18,13 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import require_roles
 from app.core.config import settings
-from app.core.uploads import read_upload_limited
+from app.core.uploads import read_upload_validated
 from app.core.security import (
     generate_temporary_password,
     get_client_ip,
@@ -31,6 +32,13 @@ from app.core.security import (
     password_policy_error,
 )
 from app.database.db import db_session, log_audit, row_to_dict, rows_to_dicts, utc_now
+from app.services.backup import (
+    BackupError,
+    create_backup,
+    list_backups,
+    resolve_backup_file,
+    verify_backup,
+)
 from app.services.credential_vault import build_credentials_csv, credential_vault
 from app.services.student_import import ImportFileError, process_student_import
 
@@ -222,7 +230,9 @@ async def upload_academic_document(
 ):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are permitted for academic documents.")
-    content = await read_upload_limited(file, label="Academic document")
+    content = await read_upload_validated(
+        file, allowed={"pdf"}, label="Academic document"
+    )
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename).name)
     stored_name = f"{secrets.token_hex(6)}_{safe_name}"
     dest = settings.UPLOAD_DIR / "documents" / stored_name
@@ -422,7 +432,11 @@ async def upload_gallery_media(
         raise HTTPException(status_code=400, detail="Unsupported image format. Use JPG, PNG, or WEBP.")
     if mtype == "VIDEO" and ext not in allowed_vid:
         raise HTTPException(status_code=400, detail="Unsupported video format. Use MP4, WEBM, or MOV.")
-    content = await read_upload_limited(file, label=f"{mtype.title()} upload")
+    content = await read_upload_validated(
+        file,
+        allowed={"image"} if mtype == "IMAGE" else {"video"},
+        label=f"{mtype.title()} upload",
+    )
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename or "media").name)
     stored_name = f"{secrets.token_hex(6)}_{safe_name}"
     dest = settings.UPLOAD_DIR / "images" / stored_name
@@ -521,7 +535,8 @@ def admin_reset_student_password(
             """
             UPDATE users
             SET password_hash = ?, must_change_password = ?,
-                password_changed_at = NULL, updated_at = ?
+                password_changed_at = NULL, updated_at = ?,
+                token_version = token_version + 1
             WHERE id = ?
             """,
             (
@@ -579,7 +594,11 @@ async def _handle_bulk_login_import(
 ) -> dict[str, Any]:
     """Shared implementation for the new import route and its legacy alias."""
     filename = file.filename or "students.csv"
-    raw = await read_upload_limited(file, label="Import file")
+    raw = await read_upload_validated(
+        file,
+        allowed={"csv", "xlsx"},
+        label="Import file",
+    )
     client_ip = get_client_ip(request)
 
     try:
@@ -1053,4 +1072,91 @@ def admin_list_audit_logs(limit: int = 100, user: dict = Depends(require_roles("
     with db_session() as conn:
         rows = rows_to_dicts(conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall())
     return {"audit_logs": rows}
+
+
+# ---------------------------------------------------------------------------
+# Backups (create/list/verify/download only; restore is intentionally offline)
+# ---------------------------------------------------------------------------
+@router.post("/backups", status_code=201)
+async def create_platform_backup(user: dict = Depends(require_roles("SUPER_ADMIN"))):
+    """Create a verified snapshot of the database and uploads.
+
+    Restore is deliberately not exposed over HTTP: replacing a live SQLite
+    database underneath the API would corrupt open transactions. Use
+    ``backend/backup_cli.py restore`` while the API and executor are stopped.
+    """
+    try:
+        archive = await run_in_threadpool(create_backup)
+    except BackupError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not write the backup: {exc}"
+        ) from exc
+
+    with db_session() as conn:
+        log_audit(
+            conn,
+            user["id"],
+            user["role"],
+            "CREATE_BACKUP",
+            "backup",
+            archive.name,
+            {"size_bytes": archive.stat().st_size},
+        )
+    return {
+        "name": archive.name,
+        "size_bytes": archive.stat().st_size,
+        "created_at": utc_now(),
+    }
+
+
+@router.get("/backups")
+def admin_list_backups(user: dict = Depends(require_roles("SUPER_ADMIN"))):
+    return {
+        "backups": list_backups(),
+        "backup_dir": str(settings.BACKUP_DIR),
+        "retention_days": settings.BACKUP_RETENTION_DAYS,
+    }
+
+
+@router.post("/backups/{name}/verify")
+async def admin_verify_backup(
+    name: str, user: dict = Depends(require_roles("SUPER_ADMIN"))
+):
+    try:
+        archive = resolve_backup_file(name)
+        manifest = await run_in_threadpool(verify_backup, archive)
+    except BackupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"name": archive.name, "valid": True, "manifest": manifest}
+
+
+@router.get("/backups/{name}/download")
+def admin_download_backup(
+    name: str, user: dict = Depends(require_roles("SUPER_ADMIN"))
+):
+    """Download one archive. The response contains the full institutional data set."""
+    try:
+        archive = resolve_backup_file(name)
+    except BackupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with db_session() as conn:
+        log_audit(
+            conn,
+            user["id"],
+            user["role"],
+            "DOWNLOAD_BACKUP",
+            "backup",
+            archive.name,
+        )
+    return FileResponse(
+        path=archive,
+        media_type="application/zip",
+        filename=archive.name,
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 

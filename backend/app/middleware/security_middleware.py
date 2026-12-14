@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import time
+import uuid
 from collections import defaultdict, deque
-from typing import Deque
+from typing import Deque, Optional
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -39,6 +40,23 @@ class SecurityHeadersAndRateLimitMiddleware(BaseHTTPMiddleware):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["X-XSS-Protection"] = "0"
+        # API responses are data, not documents. The interactive development
+        # docs need their bundled CDN assets and inline initialization script.
+        if request.url.path.rstrip("/") == "/api/docs":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net "
+                "'unsafe-inline'; style-src 'self' https://cdn.jsdelivr.net "
+                "'unsafe-inline'; img-src 'self' data: https://fastapi.tiangolo.com; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
+                "object-src 'none'"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+            )
+        request_id: Optional[str] = getattr(request.state, "request_id", None)
+        if request_id:
+            response.headers["X-Request-ID"] = request_id
         response.headers["Permissions-Policy"] = (
             "camera=(), microphone=(), geolocation=()"
         )
@@ -59,6 +77,7 @@ class SecurityHeadersAndRateLimitMiddleware(BaseHTTPMiddleware):
             response.headers["Pragma"] = "no-cache"
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        request.state.request_id = uuid.uuid4().hex
         if request.method == "OPTIONS" or not request.url.path.startswith(
             _RATE_LIMITED_PREFIX
         ):

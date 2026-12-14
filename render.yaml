@@ -4,10 +4,10 @@
 #   - vemu-aiml-api  FastAPI backend with a persistent disk (SQLite + uploads)
 #   - vemu-aiml-web  React/Vite static site (CDN)
 #
-# The API service runs the isolated code executor as a subprocess fallback, so
-# Python and C submissions work out of the box on Render's native runtime
-# (gcc is preinstalled). Java requires a JDK, which Render's native runtimes do
-# not provide; see docs/DEPLOY_RENDER.md.
+# The API service disables coding execution because Render's native runtime
+# cannot provide the Docker sandbox required for production. Use the
+# GoDaddy/VPS guide for a deployment that enables coding examinations.
+# Python/C/Java execution remains available in local development.
 #
 # The service names determine the URLs used below. If Render reports that a
 # name is unavailable, change the names and update CORS_ORIGINS and
@@ -47,6 +47,17 @@ services:
         generateValue: true
       - key: EXECUTOR_SHARED_SECRET
         generateValue: true
+      # Native Render services cannot run the Docker sandbox. Coding execution
+      # is therefore disabled on this blueprint; use the GoDaddy/VPS guide with
+      # Docker to enable it. This is a fail-closed production configuration.
+      - key: EXECUTOR_SANDBOX
+        value: disabled
+      - key: CODING_EXECUTION_ENABLED
+        value: "false"
+      - key: BACKUP_DIR
+        value: /var/data/backups
+      - key: BACKUP_RETENTION_DAYS
+        value: "14"
     disk:
       name: vemu-data
       mountPath: /var/data
@@ -83,6 +94,18 @@ services:
       - path: /*
         name: Strict-Transport-Security
         value: max-age=31536000; includeSubDomains
+      - path: /*
+        name: Content-Security-Policy
+        value: >-
+          default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+          img-src 'self' data: blob: https://vemu-aiml-api.onrender.com;
+          font-src 'self' data:; connect-src 'self' https://vemu-aiml-api.onrender.com;
+          worker-src 'self' blob:; child-src 'self' blob:; frame-ancestors 'none';
+          base-uri 'self'; form-action 'self'; object-src 'none';
+          upgrade-insecure-requests
+      - path: /*
+        name: X-Permitted-Cross-Domain-Policies
+        value: none
       # Vite fingerprints files in /assets, so they can be cached forever.
       - path: /assets/*
         name: Cache-Control

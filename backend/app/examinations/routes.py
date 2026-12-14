@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.auth import require_roles
-from app.core.uploads import read_upload_limited
+from app.core.uploads import read_upload_validated
 from app.database.db import db_session, log_audit, row_to_dict, rows_to_dicts, utc_now
 
 router = APIRouter(prefix="/examinations", tags=["MCQ & Combined Examinations"])
@@ -709,7 +709,11 @@ async def bulk_import_questions(
 ):
     """Bulk import MCQs from CSV (category,statement,option_a,option_b,option_c,option_d,correct_option,explanation,difficulty)."""
     import csv, io
-    raw = (await read_upload_limited(file, label="Question import file")).decode("utf-8-sig")
+    raw = (
+        await read_upload_validated(
+            file, allowed={"csv"}, label="Question import file"
+        )
+    ).decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(raw))
     imported = 0
     with db_session() as conn:
@@ -782,7 +786,9 @@ async def upload_and_analyze_question_paper(
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
     """Analyze an uploaded PDF, DOCX, or TXT question paper, extract MCQs, store them, and prepare a ready Question Paper."""
-    content = await read_upload_limited(file, label="Question paper")
+    content = await read_upload_validated(
+        file, allowed={"pdf", "docx", "text"}, label="Question paper"
+    )
     try:
         raw_text = extract_text_from_document(file.filename or "paper.txt", content)
     except ValueError as err:

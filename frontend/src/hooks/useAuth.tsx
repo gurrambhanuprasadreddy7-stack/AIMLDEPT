@@ -17,7 +17,7 @@ interface AuthContextValue {
   loading: boolean;
   login: (identifier: string, password: string) => Promise<AuthUser>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
 
@@ -76,9 +76,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await refreshProfile();
   };
 
-  const logout = () => {
+  const logout = async () => {
+    // Start revocation before clearing local credentials (apiRequest reads the
+    // access token synchronously). The UI signs out immediately; the request
+    // continues in the background so a slow server cannot trap the user.
+    const revocation = apiRequest("/auth/logout", { method: "POST" }).catch(
+      () => undefined
+    );
     clearTokens();
     setUser(null);
+    await revocation;
   };
 
   return (

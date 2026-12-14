@@ -1,0 +1,338 @@
+"""Consistent, verifiable backups for the SQLite database and uploaded files.
+
+The backup format is a ZIP archive containing:
+
+    manifest.json          metadata and SHA-256 of the database
+    database.sqlite        consistent snapshot taken with SQLite's backup API
+    uploads/...            uploaded images and documents
+
+Restore validates every path, the archive size, and the database checksum
+before replacing anything, and keeps a ``.pre-restore`` copy of the current
+database. Restores must be run while the API and executor are stopped.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterable
+
+from app.core.config import settings
+
+BACKUP_PREFIX = "vemu-backup-"
+MANIFEST_NAME = "manifest.json"
+DATABASE_NAME = "database.sqlite"
+UPLOAD_PREFIX = "uploads/"
+_SKIP_DIRS = {".exec_runs", "__pycache__", ".pytest_cache", ".git"}
+# A restore should never be able to fill the disk with a malicious archive.
+MAX_RESTORE_BYTES = 20 * 1024 * 1024 * 1024
+
+
+class BackupError(RuntimeError):
+    """Raised when a backup cannot be created or safely restored."""
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _iter_upload_files(upload_dir: Path) -> Iterable[Path]:
+    if not upload_dir.exists():
+        return
+    for root, dirs, files in os.walk(upload_dir):
+        dirs[:] = sorted(
+            name for name in dirs if name not in _SKIP_DIRS and not name.startswith(".")
+        )
+        for name in sorted(files):
+            path = Path(root) / name
+            if path.is_file() and not path.is_symlink():
+                yield path
+
+
+def _snapshot_database(source: Path, destination: Path) -> None:
+    if not source.is_file():
+        raise BackupError(f"Database file not found: {source}")
+    source_conn = sqlite3.connect(str(source), timeout=30)
+    destination_conn = sqlite3.connect(str(destination))
+    try:
+        source_conn.backup(destination_conn)
+        destination_conn.execute("PRAGMA journal_mode = DELETE;")
+        integrity = destination_conn.execute("PRAGMA integrity_check;").fetchone()
+        if not integrity or str(integrity[0]).lower() != "ok":
+            raise BackupError("SQLite integrity check failed for the backup snapshot.")
+    finally:
+        destination_conn.close()
+        source_conn.close()
+
+
+def create_backup(
+    *,
+    backup_dir: Path | None = None,
+    database_path: Path | None = None,
+    upload_dir: Path | None = None,
+    retention_days: int | None = None,
+) -> Path:
+    """Create a timestamped backup archive and apply the retention policy."""
+    database = Path(database_path or settings.SQLITE_PATH).expanduser().resolve()
+    uploads = Path(upload_dir or settings.UPLOAD_DIR).expanduser().resolve()
+    target_dir = Path(backup_dir or settings.BACKUP_DIR).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    keep_days = (
+        settings.BACKUP_RETENTION_DAYS if retention_days is None else retention_days
+    )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    archive = target_dir / f"{BACKUP_PREFIX}{stamp}.zip"
+    # Two backups in the same second must not overwrite each other.
+    counter = 1
+    while archive.exists():
+        archive = target_dir / f"{BACKUP_PREFIX}{stamp}-{counter}.zip"
+        counter += 1
+
+    with tempfile.TemporaryDirectory(prefix="vemu_backup_") as tmp:
+        snapshot = Path(tmp) / DATABASE_NAME
+        _snapshot_database(database, snapshot)
+
+        upload_files = list(_iter_upload_files(uploads))
+        upload_bytes = sum(path.stat().st_size for path in upload_files)
+        manifest = {
+            "format": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "database": {
+                "name": DATABASE_NAME,
+                "size": snapshot.stat().st_size,
+                "sha256": _sha256(snapshot),
+            },
+            "uploads": {
+                "included": uploads.exists(),
+                "files": len(upload_files),
+                "bytes": upload_bytes,
+            },
+        }
+
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            bundle.write(snapshot, DATABASE_NAME)
+            bundle.writestr(
+                MANIFEST_NAME,
+                json.dumps(manifest, indent=2, sort_keys=True),
+            )
+            for path in upload_files:
+                relative = path.relative_to(uploads).as_posix()
+                bundle.write(path, f"{UPLOAD_PREFIX}{relative}")
+
+    # Verify the archive immediately; a corrupt backup is worse than no backup.
+    verify_backup(archive)
+    _apply_retention(target_dir, keep_days)
+    return archive
+
+
+def _apply_retention(target_dir: Path, keep_days: int) -> None:
+    if keep_days <= 0:
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    cutoff_ts = cutoff.timestamp()
+    for archive in target_dir.glob(f"{BACKUP_PREFIX}*.zip"):
+        try:
+            if archive.stat().st_mtime < cutoff_ts:
+                archive.unlink()
+        except OSError:
+            # A failed cleanup must not invalidate a successful backup.
+            continue
+
+
+def _safe_member(name: str) -> bool:
+    if "\\" in name or "\x00" in name:
+        return False
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or (path.drive and path.drive != ""):
+        return False
+    return name == MANIFEST_NAME or name == DATABASE_NAME or name.startswith(UPLOAD_PREFIX)
+
+
+def verify_backup(archive: Path) -> dict:
+    """Validate archive structure, path safety, size, and the database checksum."""
+    archive = Path(archive)
+    if not archive.is_file():
+        raise BackupError(f"Backup archive not found: {archive}")
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            infos = bundle.infolist()
+            names = [info.filename for info in infos]
+            if MANIFEST_NAME not in names or DATABASE_NAME not in names:
+                raise BackupError("Backup is missing its manifest or database.")
+            if any(not _safe_member(name) for name in names):
+                raise BackupError("Backup contains an unsafe file path.")
+            if len(names) != len(set(names)):
+                # Duplicate names can make verification read one member while
+                # extraction writes a different one.
+                raise BackupError("Backup contains duplicate file entries.")
+            if any(info.file_size < 0 for info in infos):
+                raise BackupError("Backup contains an invalid file size.")
+            total = sum(info.file_size for info in infos)
+            if total > MAX_RESTORE_BYTES:
+                raise BackupError("Backup is larger than the safe restore limit.")
+            manifest = json.loads(bundle.read(MANIFEST_NAME).decode("utf-8"))
+            if not isinstance(manifest, dict) or manifest.get("format") != 1:
+                raise BackupError("Unsupported backup format.")
+            digest = hashlib.sha256()
+            size = 0
+            with bundle.open(DATABASE_NAME) as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+            expected = manifest.get("database", {})
+            if size != expected.get("size") or digest.hexdigest() != expected.get("sha256"):
+                raise BackupError("Backup database checksum does not match its manifest.")
+            return manifest
+    except zipfile.BadZipFile as exc:
+        raise BackupError("Backup is not a valid ZIP archive.") from exc
+    except json.JSONDecodeError as exc:
+        raise BackupError("Backup manifest is not valid JSON.") from exc
+
+
+def restore_backup(
+    *,
+    archive: Path,
+    database_path: Path | None = None,
+    upload_dir: Path | None = None,
+    force: bool = False,
+) -> dict:
+    """Restore a verified backup, preserving the current database as a fallback."""
+    database = Path(database_path or settings.SQLITE_PATH).expanduser().resolve()
+    uploads = Path(upload_dir or settings.UPLOAD_DIR).expanduser().resolve()
+    manifest = verify_backup(Path(archive))
+    if (database.exists() or uploads.exists()) and not force:
+        raise BackupError(
+            "Target database or uploads already exist. Re-run with force=True "
+            "only after stopping the API and taking a fresh backup."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vemu_restore_") as tmp:
+        extract_root = Path(tmp) / "extract"
+        extract_root.mkdir()
+        with zipfile.ZipFile(archive) as bundle:
+            for member in bundle.infolist():
+                if member.is_dir():
+                    continue
+                target = (extract_root / member.filename).resolve()
+                if extract_root.resolve() not in target.parents and target != extract_root.resolve():
+                    raise BackupError("Backup extraction escaped the target directory.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(member) as source, target.open("wb") as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+
+        restored_db = extract_root / DATABASE_NAME
+        conn = sqlite3.connect(str(restored_db))
+        try:
+            integrity = conn.execute("PRAGMA integrity_check;").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                raise BackupError("Restored database failed its integrity check.")
+        finally:
+            conn.close()
+
+        database.parent.mkdir(parents=True, exist_ok=True)
+        if database.exists():
+            shutil.copy2(database, database.with_name(database.name + ".pre-restore"))
+        shutil.copy2(restored_db, database)
+        for suffix in ("-wal", "-shm"):
+            Path(str(database) + suffix).unlink(missing_ok=True)
+
+        restored_uploads = extract_root / "uploads"
+        # A restore must reproduce the snapshot exactly. Remove the live uploads
+        # (the CLI requires force and stopped services) even when the snapshot
+        # contained no files, so stale media cannot survive a rollback.
+        if uploads.exists() and force:
+            shutil.rmtree(uploads)
+        uploads.mkdir(parents=True, exist_ok=True)
+        if restored_uploads.is_dir():
+            shutil.copytree(restored_uploads, uploads, dirs_exist_ok=True)
+    return {
+        "restored": True,
+        "created_at": manifest.get("created_at"),
+        "archive": str(archive),
+        "database": str(database),
+        "uploads": str(uploads),
+    }
+
+
+def list_backups(*, backup_dir: Path | None = None) -> list[dict]:
+    """List backup archives newest first without reading their contents."""
+    target_dir = Path(backup_dir or settings.BACKUP_DIR).expanduser().resolve()
+    if not target_dir.is_dir():
+        return []
+    items: list[dict] = []
+    for archive in sorted(
+        target_dir.glob(f"{BACKUP_PREFIX}*.zip"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    ):
+        try:
+            stat = archive.stat()
+        except OSError:
+            continue
+        items.append(
+            {
+                "name": archive.name,
+                "size_bytes": stat.st_size,
+                "created_at": datetime.fromtimestamp(
+                    stat.st_mtime, tz=timezone.utc
+                ).isoformat(),
+            }
+        )
+    return items
+
+
+def prune_backups(*, backup_dir: Path | None = None, keep_days: int | None = None) -> int:
+    """Delete archives older than the retention window; return the count removed."""
+    target_dir = Path(backup_dir or settings.BACKUP_DIR).expanduser().resolve()
+    days = settings.BACKUP_RETENTION_DAYS if keep_days is None else keep_days
+    if days <= 0 or not target_dir.is_dir():
+        return 0
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=days)).timestamp()
+    removed = 0
+    for archive in target_dir.glob(f"{BACKUP_PREFIX}*.zip"):
+        try:
+            if archive.stat().st_mtime < cutoff_ts:
+                archive.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def resolve_backup_file(name: str, *, backup_dir: Path | None = None) -> Path:
+    """Resolve a backup filename for download, rejecting traversal attempts."""
+    if (
+        not name
+        or Path(name).name != name
+        or not name.startswith(BACKUP_PREFIX)
+        or not name.endswith(".zip")
+    ):
+        raise BackupError("Invalid backup file name.")
+    target_dir = Path(backup_dir or settings.BACKUP_DIR).expanduser().resolve()
+    candidate = (target_dir / name).resolve()
+    if candidate.parent != target_dir or not candidate.is_file():
+        raise BackupError("Backup file not found.")
+    return candidate
+
+
+__all__ = [
+    "BACKUP_PREFIX",
+    "BackupError",
+    "create_backup",
+    "list_backups",
+    "prune_backups",
+    "resolve_backup_file",
+    "restore_backup",
+    "verify_backup",
+]

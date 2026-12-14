@@ -31,6 +31,10 @@ def production_config_errors(
     admin_setup_token: str,
     executor_secret: str,
     cors_origins: list[str],
+    alert_webhook_url: str = "",
+    alert_webhook_secret: str = "",
+    executor_sandbox: str | None = None,
+    allow_unsandboxed_executor: bool = False,
 ) -> list[str]:
     """Return configuration problems that must block a production start.
 
@@ -67,6 +71,31 @@ def production_config_errors(
         errors.append(
             "CORS_ORIGINS must list explicit front-end origins; '*' is not allowed."
         )
+    if alert_webhook_url:
+        if not alert_webhook_url.lower().startswith("https://"):
+            errors.append("ALERT_WEBHOOK_URL must use HTTPS in production.")
+        if len(alert_webhook_secret) < 32 or _is_placeholder_secret(alert_webhook_secret):
+            errors.append(
+                "ALERT_WEBHOOK_SECRET must be a unique random secret of at least "
+                "32 characters when ALERT_WEBHOOK_URL is configured."
+            )
+    if executor_sandbox is not None:
+        mode = executor_sandbox.strip().lower()
+        if mode not in {"auto", "docker", "process", "disabled"}:
+            errors.append(
+                "EXECUTOR_SANDBOX must be one of: auto, docker, process, disabled."
+            )
+        if mode == "auto":
+            errors.append(
+                "EXECUTOR_SANDBOX must be set explicitly to 'docker' or 'disabled' "
+                "in production (the development process runner is not a sandbox)."
+            )
+        if mode == "process" and not allow_unsandboxed_executor:
+            errors.append(
+                "EXECUTOR_SANDBOX=process is not permitted in production. Use "
+                "Docker, disable coding, or explicitly accept the risk with "
+                "EXECUTOR_ALLOW_UNSANDBOXED=true."
+            )
     return errors
 
 
@@ -119,11 +148,25 @@ class Settings:
     UPLOAD_DIR: Path = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "uploads")))
     MAX_UPLOAD_MB: int = max(1, int(os.getenv("MAX_UPLOAD_MB", "15")))
 
-    # Isolated Code Execution Service (separate OS process, no Docker)
+    # Isolated Code Execution Service. Docker is the only supported production
+    # sandbox; the process runner is a development convenience. "disabled"
+    # turns coding submissions off for deployments that cannot run containers.
     EXECUTOR_SERVICE_URL: str = os.getenv("EXECUTOR_SERVICE_URL", "http://127.0.0.1:8100")
     EXECUTOR_SHARED_SECRET: str = os.getenv(
         "EXECUTOR_SHARED_SECRET",
         DEFAULT_EXECUTOR_SECRET,
+    )
+    EXECUTOR_SANDBOX: str = os.getenv("EXECUTOR_SANDBOX", "auto").strip().lower()
+    EXECUTOR_DOCKER_IMAGE: str = os.getenv(
+        "EXECUTOR_DOCKER_IMAGE", "vemu-executor:latest"
+    )
+    EXECUTOR_ALLOW_UNSANDBOXED: bool = os.getenv(
+        "EXECUTOR_ALLOW_UNSANDBOXED", "false"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    CODING_EXECUTION_ENABLED: bool = (
+        EXECUTOR_SANDBOX != "disabled"
+        and os.getenv("CODING_EXECUTION_ENABLED", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
     EXECUTOR_TIMEOUT_SECONDS: int = int(os.getenv("EXECUTOR_TIMEOUT_SECONDS", "5"))
     EXECUTOR_MEMORY_LIMIT_MB: int = int(os.getenv("EXECUTOR_MEMORY_LIMIT_MB", "256"))
@@ -138,6 +181,19 @@ class Settings:
     LOGIN_FAILURE_WINDOW_SECONDS: int = int(
         os.getenv("LOGIN_FAILURE_WINDOW_SECONDS", "900")
     )
+
+    # Backups. Archives contain the database and every uploaded file, so the
+    # directory must be on a different disk from the live data in production.
+    BACKUP_DIR: Path = Path(
+        os.getenv("BACKUP_DIR", str(BASE_DIR / "backups"))
+    )
+    BACKUP_RETENTION_DAYS: int = max(0, int(os.getenv("BACKUP_RETENTION_DAYS", "14")))
+
+    # Outbound notification delivery. When ALERT_WEBHOOK_URL is set, every
+    # dispatch is POSTed to that endpoint with an HMAC-SHA256 signature.
+    ALERT_WEBHOOK_URL: str = os.getenv("ALERT_WEBHOOK_URL", "").strip()
+    ALERT_WEBHOOK_SECRET: str = os.getenv("ALERT_WEBHOOK_SECRET", "").strip()
+    ALERT_TIMEOUT_SECONDS: float = float(os.getenv("ALERT_TIMEOUT_SECONDS", "10"))
 
     # Bulk student import limits. The credentials CSV is kept only in memory
     # for a short one-time download window and is never written to the database.
@@ -166,6 +222,10 @@ if settings.ENVIRONMENT == "production":
         settings.ADMIN_SETUP_TOKEN,
         settings.EXECUTOR_SHARED_SECRET,
         settings.CORS_ORIGINS,
+        settings.ALERT_WEBHOOK_URL,
+        settings.ALERT_WEBHOOK_SECRET,
+        settings.EXECUTOR_SANDBOX,
+        settings.EXECUTOR_ALLOW_UNSANDBOXED,
     )
     if _production_errors:
         raise RuntimeError(

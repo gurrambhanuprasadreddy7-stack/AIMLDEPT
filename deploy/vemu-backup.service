@@ -1,0 +1,17 @@
+[Unit]
+Description=VEMU AI&ML platform backup
+Documentation=file:/opt/vemu-aiml/docs/DEPLOYMENT_GODADDY.md
+After=network.target
+
+[Service]
+Type=oneshot
+User=vemu
+Group=vemu
+WorkingDirectory=/opt/vemu-aiml/backend
+EnvironmentFile=/opt/vemu-aiml/backend/.env
+ExecStart=/opt/vemu-aiml/backend/.venv/bin/python backup_cli.py create
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true

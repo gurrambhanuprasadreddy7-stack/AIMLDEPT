@@ -136,6 +136,14 @@ def submit_code(
     payload: CodeSubmissionRequest,
     user: dict = Depends(require_roles("STUDENT", "FACULTY", "PLACEMENT_COORDINATOR", "SUPER_ADMIN")),
 ):
+    if not settings.CODING_EXECUTION_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Code execution is disabled on this deployment. Contact the "
+                "administrator if coding examinations should be enabled."
+            ),
+        )
     with db_session() as conn:
         problem = row_to_dict(conn.execute("SELECT * FROM coding_problems WHERE id = ?", (payload.problem_id,)).fetchone())
         if not problem:

@@ -71,7 +71,7 @@ export const LoginPage: React.FC<{ studentOnly?: boolean }> = ({ studentOnly = f
   };
 
   const cancelForcedChange = () => {
-    logout();
+    void logout();
     setPendingUser(null);
     setPassword("");
     setNewPassword("");

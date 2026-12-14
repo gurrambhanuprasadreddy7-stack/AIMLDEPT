@@ -129,6 +129,7 @@ def create_token(
     token_type: str = "access",
     expires_seconds: Optional[int] = None,
     extra: Optional[dict[str, Any]] = None,
+    token_version: int = 0,
 ) -> str:
     now = int(time.time())
     if expires_seconds is None:
@@ -141,6 +142,7 @@ def create_token(
         "sub": str(subject),
         "role": role,
         "type": token_type,
+        "ver": int(token_version),
         "iat": now,
         "exp": now + expires_seconds,
         "jti": secrets.token_hex(12),

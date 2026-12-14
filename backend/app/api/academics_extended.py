@@ -162,7 +162,7 @@ from pathlib import Path
 from fastapi import File, Form, UploadFile
 from fastapi.responses import FileResponse
 from app.core.config import settings
-from app.core.uploads import read_upload_limited
+from app.core.uploads import read_upload_validated
 
 
 @router.get("/year-materials")
@@ -208,7 +208,9 @@ async def upload_year_material(
         raise HTTPException(status_code=422, detail="year_of_study must be 1, 2, 3, or 4.")
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are permitted.")
-    content = await read_upload_limited(file, label="Year material")
+    content = await read_upload_validated(
+        file, allowed={"pdf"}, label="Year material"
+    )
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename).name)
     stored_name = f"{secrets.token_hex(6)}_{safe_name}"
     dest = settings.UPLOAD_DIR / "documents" / stored_name
@@ -249,7 +251,9 @@ async def update_year_material(
         if file is not None and file.filename:
             if not file.filename.lower().endswith(".pdf"):
                 raise HTTPException(status_code=400, detail="Only PDF files are permitted.")
-            content = await read_upload_limited(file, label="Year material")
+            content = await read_upload_validated(
+                file, allowed={"pdf"}, label="Year material"
+            )
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename).name)
             stored_name = f"{secrets.token_hex(6)}_{safe_name}"
             dest = settings.UPLOAD_DIR / "documents" / stored_name

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily VEMU AI&ML platform backup
+Documentation=file:/opt/vemu-aiml/docs/DEPLOYMENT_GODADDY.md
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

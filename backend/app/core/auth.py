@@ -13,7 +13,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 # When a student is holding an admin-issued temporary password, only these
 # endpoints remain available: one to inspect the flag and one to clear it.
-_PASSWORD_CHANGE_ALLOWED_SUFFIXES = ("/auth/me", "/auth/change-password")
+_PASSWORD_CHANGE_ALLOWED_SUFFIXES = ("/auth/me", "/auth/change-password", "/auth/logout")
 
 
 def get_current_user(
@@ -39,7 +39,8 @@ def get_current_user(
             conn.execute(
                 """
                 SELECT id, email, username, full_name, role, is_active,
-                       must_change_password, password_changed_at, phone, avatar_url
+                       must_change_password, password_changed_at, token_version,
+                       phone, avatar_url
                 FROM users WHERE id = ?
                 """,
                 (user_id,),
@@ -49,6 +50,12 @@ def get_current_user(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User account is inactive or no longer exists.",
+            )
+        if int(payload.get("ver", 0)) != int(user["token_version"]):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has been revoked. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
             )
         if user["role"] == "STUDENT":
             student = row_to_dict(

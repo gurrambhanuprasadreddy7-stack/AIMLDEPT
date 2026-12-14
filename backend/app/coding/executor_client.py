@@ -1,14 +1,18 @@
 """
 Client for the isolated code execution service.
 
-Never executes student code inside the FastAPI server process:
-  1. Calls the standalone HTTP executor service (EXECUTOR_SERVICE_URL) when running.
-  2. In local single-command test/dev mode when the HTTP service isn't started,
-     spawns a dedicated isolated subprocess worker (`executor/worker_cli.py`) via stdin/stdout JSON.
+Call path:
+  1. Call the standalone HTTP executor service (EXECUTOR_SERVICE_URL) when running.
+  2. In local development only, when the HTTP service is not reachable and the
+     configured sandbox permits it, spawn a dedicated isolated subprocess worker
+     (`executor/worker_cli.py`) via stdin/stdout JSON.
+
+Production, Docker mode, and disabled mode never degrade to the unsandboxed
+process worker. An outage is reported to the caller instead.
 
 If the HTTP service answers with an error, that error is reported instead of
-being hidden by the fallback. Falling back after a timeout would also risk
-running the same submission twice, so timeouts are reported directly.
+being hidden by a fallback. Falling back after a timeout would also risk running
+the same submission twice, so timeouts are reported directly.
 """
 from __future__ import annotations
 
@@ -84,14 +88,15 @@ def submit_to_isolated_executor(payload: dict[str, Any]) -> dict[str, Any]:
             f"The isolated execution service returned HTTP {resp.status_code}.",
         )
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        # Expected when only the API is running (no separate executor process).
-        logger.debug("Executor service is not reachable; using the subprocess worker.")
+        # Expected in development when only the API is running. The checks
+        # below decide whether a subprocess worker is permitted.
+        logger.debug("Executor service is not reachable; checking fallback policy.")
     except httpx.TimeoutException:
         logger.warning("Executor service timed out after %.0f seconds.", timeout)
         return _error_result(payload, "Execution timed out in the isolated executor.")
     except httpx.HTTPError as exc:
         logger.warning(
-            "Executor service request failed (%s); using the subprocess worker.",
+            "Executor service request failed (%s); checking fallback policy.",
             exc,
         )
     except Exception:
@@ -99,6 +104,16 @@ def submit_to_isolated_executor(payload: dict[str, Any]) -> dict[str, Any]:
         return _error_result(payload, "Could not contact the isolated execution service.")
 
     # Fallback: separate OS worker process (still outside the FastAPI server process).
+    # Production and Docker deployments must never degrade to the unsandboxed
+    # process runner when the executor is down: report the outage instead.
+    if settings.ENVIRONMENT == "production" or settings.EXECUTOR_SANDBOX == "docker":
+        logger.error("The isolated execution service is unavailable; refusing to downgrade.")
+        return _error_result(
+            payload,
+            "The isolated execution service is unavailable. Please try again shortly.",
+        )
+    if settings.EXECUTOR_SANDBOX == "disabled":
+        return _error_result(payload, "Code execution is disabled on this deployment.")
     try:
         proc = subprocess.run(
             [sys.executable, str(WORKER_CLI)],

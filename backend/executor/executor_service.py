@@ -1,27 +1,34 @@
 """
-Dedicated Isolated Code Execution Microservice (NO Docker).
+Dedicated Isolated Code Execution Microservice.
 
 Runs as a separate OS process on port 8100 (or invoked as an isolated worker).
 It never executes student code inside the main FastAPI application process.
 
 Isolation controls
 ------------------
-Linux / macOS (production target):
+Docker sandbox (the only supported production mode):
+  - ``--network none``: no outbound or inbound network
+  - ``--read-only`` root filesystem with a per-job writable workspace
+  - ``--cap-drop ALL`` and ``no-new-privileges``
+  - memory, CPU, PID, and open-file limits
+  - non-root user, no application secrets in the container environment
+  - container killed and removed after every test case
+
+POSIX process runner (development only):
   - POSIX rlimits: RLIMIT_CPU, RLIMIT_AS, RLIMIT_FSIZE, RLIMIT_NPROC
   - New session/process group per run, killed as a group on timeout
   - Per-job temporary directory with automatic cleanup
   - Sanitized environment (no application secrets)
 
-Windows (local development):
+Windows process runner (development only):
   - Windows Job Object with process-memory and active-process limits
   - CREATE_SUSPENDED -> assign Job Object -> resume, avoiding a limit race
   - Strict wall-clock timeout with process-tree termination
   - Per-job temporary directory with automatic cleanup
-  - Sanitized environment (no application secrets)
 
-The Windows fallback is a development convenience. Do not claim production-grade
-sandboxing until the deployment host's controls have been independently tested.
-For production, run this service on Linux with the rlimits below enabled.
+Production refuses to start unless ``EXECUTOR_SANDBOX=docker`` (recommended) or
+``EXECUTOR_SANDBOX=disabled``. ``process`` is accepted only with the explicit
+``EXECUTOR_ALLOW_UNSANDBOXED=true`` acknowledgement.
 """
 from __future__ import annotations
 
@@ -33,11 +40,13 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # Match the API process: load backend/.env, but let real environment variables
@@ -59,6 +68,19 @@ EXECUTOR_SHARED_SECRET = os.getenv(
     DEFAULT_EXECUTOR_SECRET,
 )
 IS_PRODUCTION = os.getenv("ENVIRONMENT", "development").strip().lower() == "production"
+SANDBOX_MODE = os.getenv("EXECUTOR_SANDBOX", "auto").strip().lower()
+DOCKER_IMAGE = os.getenv("EXECUTOR_DOCKER_IMAGE", "vemu-executor:latest")
+ALLOW_UNSANDBOXED = os.getenv("EXECUTOR_ALLOW_UNSANDBOXED", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+if SANDBOX_MODE not in {"auto", "docker", "process", "disabled"}:
+    raise RuntimeError(
+        "EXECUTOR_SANDBOX must be one of: auto, docker, process, disabled."
+    )
 
 if IS_PRODUCTION and (
     "CHANGE_ME" in EXECUTOR_SHARED_SECRET.upper()
@@ -69,10 +91,86 @@ if IS_PRODUCTION and (
         "EXECUTOR_SHARED_SECRET. Set a unique random secret of at least 32 characters."
     )
 
+if IS_PRODUCTION and SANDBOX_MODE == "auto":
+    raise RuntimeError(
+        "Refusing to start the executor in production with EXECUTOR_SANDBOX=auto. "
+        "Set EXECUTOR_SANDBOX=docker (recommended) or EXECUTOR_SANDBOX=disabled."
+    )
+if IS_PRODUCTION and SANDBOX_MODE == "process" and not ALLOW_UNSANDBOXED:
+    raise RuntimeError(
+        "Refusing to run unsandboxed code in production. Use "
+        "EXECUTOR_SANDBOX=docker, disable coding, or explicitly set "
+        "EXECUTOR_ALLOW_UNSANDBOXED=true after accepting the risk."
+    )
+
 # Limit simultaneous compiler/runtime processes so a burst of submissions
 # cannot exhaust the host. Each execution already has its own memory/time limits.
 EXECUTOR_MAX_CONCURRENCY = max(1, int(os.getenv("EXECUTOR_MAX_CONCURRENCY", "2")))
 _EXECUTION_SLOTS = threading.BoundedSemaphore(EXECUTOR_MAX_CONCURRENCY)
+
+_DOCKER_AVAILABLE: Optional[bool] = None
+_DOCKER_IMAGE_AVAILABLE: Optional[bool] = None
+_DOCKER_LOCK = threading.Lock()
+
+
+def _docker_available() -> bool:
+    """Check the Docker daemon once per process (the binary alone is not enough)."""
+    global _DOCKER_AVAILABLE
+    if _DOCKER_AVAILABLE is not None:
+        return _DOCKER_AVAILABLE
+    with _DOCKER_LOCK:
+        if _DOCKER_AVAILABLE is not None:
+            return _DOCKER_AVAILABLE
+        if not shutil.which("docker"):
+            _DOCKER_AVAILABLE = False
+            return False
+        try:
+            probe = subprocess.run(
+                ["docker", "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            _DOCKER_AVAILABLE = probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _DOCKER_AVAILABLE = False
+        return _DOCKER_AVAILABLE
+
+
+def _docker_image_available() -> bool:
+    """Check that the configured sandbox image exists (auto mode only)."""
+    global _DOCKER_IMAGE_AVAILABLE
+    if _DOCKER_IMAGE_AVAILABLE is not None:
+        return _DOCKER_IMAGE_AVAILABLE
+    with _DOCKER_LOCK:
+        if _DOCKER_IMAGE_AVAILABLE is not None:
+            return _DOCKER_IMAGE_AVAILABLE
+        try:
+            probe = subprocess.run(
+                ["docker", "image", "inspect", DOCKER_IMAGE],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            _DOCKER_IMAGE_AVAILABLE = probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _DOCKER_IMAGE_AVAILABLE = False
+        return _DOCKER_IMAGE_AVAILABLE
+
+
+def _execution_backend() -> str:
+    """Resolve the configured sandbox, failing closed in production."""
+    if SANDBOX_MODE == "disabled":
+        return "disabled"
+    if SANDBOX_MODE == "docker":
+        return "docker"
+    if SANDBOX_MODE == "process":
+        return "process"
+    # Development convenience: use Docker only when both the daemon and the
+    # sandbox image are ready; otherwise use the process runner.
+    if _docker_available() and _docker_image_available():
+        return "docker"
+    return "process"
 
 app = FastAPI(title="VEMU AI&ML Isolated Code Execution Service", version="1.0.0")
 
@@ -393,6 +491,220 @@ class _RunResult:
         self.memory_kb: int = 0
 
 
+_MAX_OUTPUT_CHARS = 1_000_000
+
+
+def _communicate_limited(
+    proc: subprocess.Popen,
+    input_text: str,
+    timeout_s: float,
+    kill,
+) -> tuple[str, str, bool]:
+    """Collect stdout/stderr with a hard cap and a wall-clock timeout.
+
+    ``Popen.communicate`` buffers everything a submission prints. A student can
+    print hundreds of megabytes before the time limit expires, so both streams
+    are drained by capped reader threads and the process is killed on timeout.
+    """
+    sinks = {
+        "stdout": {"parts": [], "total": 0, "truncated": False},
+        "stderr": {"parts": [], "total": 0, "truncated": False},
+    }
+
+    def drain(stream, sink: dict) -> None:
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                remaining = _MAX_OUTPUT_CHARS - sink["total"]
+                if remaining > 0:
+                    sink["parts"].append(chunk[:remaining])
+                if len(chunk) > remaining:
+                    sink["truncated"] = True
+                sink["total"] += len(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def feed() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    readers = [
+        threading.Thread(target=drain, args=(proc.stdout, sinks["stdout"]), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, sinks["stderr"]), daemon=True),
+        threading.Thread(target=feed, daemon=True),
+    ]
+    for thread in readers:
+        thread.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    for thread in readers:
+        thread.join(timeout=5)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            if stream:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+
+    def text(sink: dict) -> str:
+        value = "".join(sink["parts"])
+        if sink["truncated"]:
+            value += "\n[output truncated at 1,000,000 characters]"
+        return value
+
+    return text(sinks["stdout"]), text(sinks["stderr"]), timed_out
+
+
+def _docker_user_args() -> list[str]:
+    if IS_WINDOWS:  # pragma: no cover - Windows only
+        return []
+    uid, gid = os.getuid(), os.getgid()  # pragma: no cover - POSIX only
+    if uid == 0:
+        uid = gid = 65534  # nobody, for hosts that run the service as root
+    return ["--user", f"{uid}:{gid}"]
+
+
+def _docker_base_args(name: str, workdir: str, memory_limit_mb: int) -> list[str]:
+    args = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "64",
+        f"--memory={max(64, memory_limit_mb)}m",
+        f"--memory-swap={max(64, memory_limit_mb)}m",
+        "--cpus=1",
+        "--ulimit",
+        "nofile=64:64",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=32m",
+        "-v",
+        f"{workdir}:/workspace",
+        "-w",
+        "/workspace",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "TMPDIR=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "PYTHONIOENCODING=utf-8",
+        "-e",
+        "PYTHONUTF8=1",
+        "-e",
+        "LANG=C.UTF-8",
+        "-e",
+        "LC_ALL=C.UTF-8",
+    ]
+    args.extend(_docker_user_args())
+    args.append(DOCKER_IMAGE)
+    return args
+
+
+def _run_docker(
+    cmd: list[str],
+    cwd: str,
+    input_text: str,
+    timeout_s: float,
+    memory_limit_mb: int,
+) -> _RunResult:
+    """Run one command in a locked-down Docker container."""
+    result = _RunResult()
+    start = time.perf_counter()
+    name = f"vemu-exec-{uuid.uuid4().hex[:16]}"
+
+    # The container user must be able to read sources and write compiled output.
+    if not IS_WINDOWS:  # pragma: no cover - POSIX only
+        try:
+            os.chmod(cwd, 0o777)
+        except OSError:
+            pass
+
+    docker_cmd = _docker_base_args(name, cwd, memory_limit_mb) + cmd
+    proc = subprocess.Popen(
+        docker_cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    def kill() -> None:
+        try:
+            subprocess.run(
+                ["docker", "kill", name],
+                capture_output=True,
+                timeout=10,
+                text=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    try:
+        stdout, stderr, timed_out = _communicate_limited(
+            proc, input_text, timeout_s, kill
+        )
+        result.returncode = proc.returncode if proc.returncode is not None else -1
+        result.stdout = stdout
+        result.stderr = stderr
+        result.timed_out = timed_out
+    finally:
+        # --rm normally removes the container; force removal also cleans up a
+        # container left behind when the docker CLI itself was killed.
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", name],
+                capture_output=True,
+                timeout=10,
+                text=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    result.elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+    return result
+
+
 def _run_isolated(
     cmd: list[str],
     cwd: str,
@@ -401,7 +713,11 @@ def _run_isolated(
     timeout_s: float,
     memory_limit_mb: int,
     is_java: bool = False,
+    backend: str = "process",
 ) -> _RunResult:
+    if backend == "docker":
+        return _run_docker(cmd, cwd, input_text, timeout_s, memory_limit_mb)
+
     result = _RunResult()
     start = time.perf_counter()
 
@@ -444,15 +760,10 @@ def _run_isolated(
                     proc.kill()
             except Exception:
                 pass
-        try:
-            out, err = proc.communicate(input=input_text, timeout=timeout_s)
-            result.returncode = proc.returncode if proc.returncode is not None else -1
-            result.stdout = out or ""
-            result.stderr = err or ""
-        except subprocess.TimeoutExpired:
-            result.timed_out = True
+
+        def kill_windows() -> None:  # pragma: no cover - Windows only
             if job:
-                try:  # pragma: no cover - Windows only
+                try:
                     ctypes_mod.WinDLL("kernel32").TerminateJobObject(job, 1)
                 except Exception:
                     pass
@@ -460,10 +771,16 @@ def _run_isolated(
                 proc.kill()
             except Exception:
                 pass
-            out, err = proc.communicate()
-            result.stdout = out or ""
-            result.stderr = err or ""
-            result.returncode = -9
+
+        try:
+            out, err, result.timed_out = _communicate_limited(
+                proc, input_text, timeout_s, kill_windows
+            )
+            result.returncode = (
+                -9 if result.timed_out else (proc.returncode if proc.returncode is not None else -1)
+            )
+            result.stdout = out
+            result.stderr = err
         finally:
             result.memory_kb = _windows_job_peak_memory_kb(job, ctypes_mod)
             _windows_job_close(job, ctypes_mod)
@@ -480,13 +797,8 @@ def _run_isolated(
             errors="replace",
             preexec_fn=_posix_preexec(timeout_s, memory_limit_mb, is_java),
         )
-        try:
-            out, err = proc.communicate(input=input_text, timeout=timeout_s)
-            result.returncode = proc.returncode if proc.returncode is not None else -1
-            result.stdout = out or ""
-            result.stderr = err or ""
-        except subprocess.TimeoutExpired:
-            result.timed_out = True
+
+        def kill_posix() -> None:  # pragma: no cover - POSIX only
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
@@ -494,10 +806,15 @@ def _run_isolated(
                     proc.kill()
                 except Exception:
                     pass
-            out, err = proc.communicate()
-            result.stdout = out or ""
-            result.stderr = err or ""
-            result.returncode = -9
+
+        out, err, result.timed_out = _communicate_limited(
+            proc, input_text, timeout_s, kill_posix
+        )
+        result.returncode = (
+            -9 if result.timed_out else (proc.returncode if proc.returncode is not None else -1)
+        )
+        result.stdout = out
+        result.stderr = err
         try:
             usage = resource.getrusage(resource.RUSAGE_CHILDREN)
             result.memory_kb = int(usage.ru_maxrss)
@@ -513,7 +830,14 @@ def _compile(
     cwd: str,
     env: dict[str, str],
     timeout_s: float = 15.0,
+    *,
+    backend: str = "process",
 ) -> tuple[bool, str]:
+    if backend == "docker":
+        result = _run_docker(cmd, cwd, "", timeout_s, memory_limit_mb=512)
+        if result.timed_out:
+            return False, "Compilation exceeded the allowed time."
+        return result.returncode == 0, (result.stderr or result.stdout or "")[:4000]
     try:
         proc = subprocess.run(
             cmd,
@@ -537,7 +861,6 @@ def _compile(
 # ---------------------------------------------------------------------------
 def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
     lang = req.language.lower()
-    tool, missing_msg = _resolve_toolchain(lang)
     total_max_marks = sum(tc.marks for tc in req.test_cases)
 
     def _error(status: str, message: str) -> dict[str, Any]:
@@ -553,6 +876,26 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
             "test_results": [],
         }
 
+    backend = _execution_backend()
+    if backend == "disabled":
+        return _error(
+            "CODE_EXECUTION_DISABLED",
+            "Code execution is disabled on this deployment.",
+        )
+    if backend == "docker" and not _docker_available():
+        return _error(
+            "INTERNAL_EVALUATION_ERROR",
+            "The Docker sandbox is configured but the Docker daemon is unavailable.",
+        )
+
+    if backend == "docker":
+        if lang not in {"c", "python", "java"}:
+            return _error("INTERNAL_EVALUATION_ERROR", f"Unsupported language: {lang}")
+        tool = {"c": "gcc", "python": "python3", "java": "javac"}[lang]
+        missing_msg = ""
+    else:
+        tool, missing_msg = _resolve_toolchain(lang)
+
     if not tool:
         return _error("INTERNAL_EVALUATION_ERROR", missing_msg)
 
@@ -567,34 +910,64 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
         run_cmd: list[str]
         compiler_output = ""
 
-        # Step 1: write source and compile if needed
+        # Step 1: write source and compile if needed. Commands use host paths
+        # for the process runner and container paths for the Docker sandbox.
         if lang == "c":
             src = work / "main.c"
-            exe = work / ("main_bin.exe" if IS_WINDOWS else "main_bin")
             src.write_text(req.source_code, encoding="utf-8")
+            if backend == "docker":
+                compile_cmd = [
+                    "gcc", "-O2", "-std=c11", "main.c", "-o", "main_bin", "-lm"
+                ]
+                run_cmd = ["/workspace/main_bin"]
+            else:
+                exe = work / ("main_bin.exe" if IS_WINDOWS else "main_bin")
+                compile_cmd = [
+                    tool, "-O2", "-std=c11", str(src), "-o", str(exe), "-lm"
+                ]
+                run_cmd = [str(exe)]
             ok, compiler_output = _compile(
-                [tool, "-O2", "-std=c11", str(src), "-o", str(exe), "-lm"],
-                tmpdir,
-                env,
+                compile_cmd, tmpdir, env, backend=backend
             )
             if not ok:
                 return _error("COMPILATION_ERROR", compiler_output)
-            run_cmd = [str(exe)]
         elif lang == "python":
             src = work / "main.py"
             src.write_text(req.source_code, encoding="utf-8")
-            ok, compiler_output = _compile([tool, "-m", "py_compile", str(src)], tmpdir, env, 5.0)
+            if backend == "docker":
+                compile_cmd = ["python3", "-m", "py_compile", "main.py"]
+                run_cmd = ["python3", "-I", "main.py"]
+            else:
+                compile_cmd = [tool, "-m", "py_compile", str(src)]
+                run_cmd = [tool, "-I", str(src)]
+            ok, compiler_output = _compile(
+                compile_cmd, tmpdir, env, 5.0, backend=backend
+            )
             if not ok:
                 return _error("COMPILATION_ERROR", compiler_output)
-            run_cmd = [tool, "-I", str(src)]
         else:  # java
             src = work / "Main.java"
             src.write_text(req.source_code, encoding="utf-8")
-            ok, compiler_output = _compile([tool, str(src)], tmpdir, env)
+            if backend == "docker":
+                compile_cmd = ["javac", "Main.java"]
+                run_cmd = [
+                    "java", f"-Xmx{req.memory_limit_mb}m", "-cp", ".", "Main"
+                ]
+            else:
+                compile_cmd = [tool, str(src)]
+                java_bin = shutil.which("java") or "java"
+                run_cmd = [
+                    java_bin,
+                    f"-Xmx{req.memory_limit_mb}m",
+                    "-cp",
+                    tmpdir,
+                    "Main",
+                ]
+            ok, compiler_output = _compile(
+                compile_cmd, tmpdir, env, backend=backend
+            )
             if not ok:
                 return _error("COMPILATION_ERROR", compiler_output)
-            java_bin = shutil.which("java") or "java"
-            run_cmd = [java_bin, f"-Xmx{req.memory_limit_mb}m", "-cp", tmpdir, "Main"]
 
         # Step 2: run every test case in a fresh isolated process
         test_results: list[dict[str, Any]] = []
@@ -613,6 +986,7 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
                 req.time_limit_seconds,
                 req.memory_limit_mb,
                 is_java=(lang == "java"),
+                backend=backend,
             )
             max_time_ms = max(max_time_ms, run.elapsed_ms)
             peak_memory_kb = max(peak_memory_kb, run.memory_kb)
@@ -727,20 +1101,31 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
+    backend = _execution_backend()
+    docker_ok = _docker_available() if backend == "docker" else False
+    ready = backend != "docker" or docker_ok
+    payload = {
+        "status": "ok" if ready else "degraded",
         "platform": "windows" if IS_WINDOWS else "posix",
+        "sandbox": backend,
+        "sandbox_ready": backend == "docker" and docker_ok,
+        "docker_image": DOCKER_IMAGE if backend == "docker" else None,
         "isolation": (
-            "windows-job-object (development fallback)"
+            "docker (network none, read-only, cap-drop all)"
+            if backend == "docker"
+            else "windows-job-object (development fallback)"
             if IS_WINDOWS
-            else "posix-rlimits"
+            else "posix-rlimits (development fallback)"
         ),
         "compilers": {
-            "c_gcc": shutil.which("gcc") is not None,
-            "python": _python_executable() is not None,
-            "java_javac": shutil.which("javac") is not None,
+            "c_gcc": backend == "docker" or shutil.which("gcc") is not None,
+            "python": backend == "docker" or _python_executable() is not None,
+            "java_javac": backend == "docker" or shutil.which("javac") is not None,
         },
     }
+    if not ready:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.post("/execute")
@@ -753,6 +1138,16 @@ def execute_endpoint(
         EXECUTOR_SHARED_SECRET.encode("utf-8"),
     ):
         raise HTTPException(status_code=403, detail="Unauthorized executor client.")
+    backend = _execution_backend()
+    if backend == "disabled":
+        raise HTTPException(
+            status_code=503, detail="Code execution is disabled on this deployment."
+        )
+    if backend == "docker" and not _docker_available():
+        raise HTTPException(
+            status_code=503,
+            detail="The Docker execution sandbox is not available on this host.",
+        )
     if not _EXECUTION_SLOTS.acquire(timeout=30):
         raise HTTPException(
             status_code=429,

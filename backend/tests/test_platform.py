@@ -11,6 +11,7 @@ _TMP_DIR = tempfile.TemporaryDirectory(prefix="vemu_test_")
 os.environ["ENVIRONMENT"] = "test"
 os.environ["SQLITE_PATH"] = str(Path(_TMP_DIR.name) / "test_vemu.db")
 os.environ["UPLOAD_DIR"] = str(Path(_TMP_DIR.name) / "uploads")
+os.environ["BACKUP_DIR"] = str(Path(_TMP_DIR.name) / "backups")
 os.environ["ADMIN_SETUP_TOKEN"] = "TEST-SETUP-TOKEN-999"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -50,6 +51,12 @@ def test_public_website_routes_and_contact():
     # Verify 6 laboratories exist
     labs = client.get("/api/v1/public/laboratories").json()["laboratories"]
     assert len(labs) == 6
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["checks"] == {"database": "ok", "uploads": "ok"}
+    assert health.headers.get("X-Request-ID")
+    assert "default-src 'none'" in health.headers.get("Content-Security-Policy", "")
 
     # Submit contact enquiry
     enq = client.post(
@@ -1133,12 +1140,15 @@ def test_bulk_student_login_generation_end_to_end():
     assert reset.json()["must_change_password"] is True
     reset_password = reset.json()["temporary_password"]
     assert reset_password and len(reset_password) == 10
-    assert client.get("/api/v1/student/overview", headers=student_hdrs).status_code == 403
+    # The administrator reset revokes every previously issued token.
+    assert client.get("/api/v1/student/overview", headers=student_hdrs).status_code == 401
     relogin = client.post(
         "/api/v1/auth/login",
         json={"identifier": "26aiml701", "password": reset_password},
     )
     assert relogin.status_code == 200 and relogin.json()["must_change_password"] is True
+    reset_hdrs = {"Authorization": f"Bearer {relogin.json()['access_token']}"}
+    assert client.get("/api/v1/student/overview", headers=reset_hdrs).status_code == 403
 
     # Only Super Admin may import or reset passwords.
     assert client.post(
@@ -1241,6 +1251,29 @@ def test_production_configuration_guard_and_forwarded_ip():
         ["https://aiml.example.org"],
     ) == []
 
+    # The unsandboxed process runner must never be a silent production default.
+    assert production_config_errors(
+        "j" * 64,
+        "a" * 32,
+        "e" * 64,
+        ["https://aiml.example.org"],
+        executor_sandbox="auto",
+    )
+    assert production_config_errors(
+        "j" * 64,
+        "a" * 32,
+        "e" * 64,
+        ["https://aiml.example.org"],
+        executor_sandbox="process",
+    )
+    assert production_config_errors(
+        "j" * 64,
+        "a" * 32,
+        "e" * 64,
+        ["https://aiml.example.org"],
+        executor_sandbox="docker",
+    ) == []
+
     previous = settings.TRUST_PROXY_HEADERS
     settings.TRUST_PROXY_HEADERS = True
     try:
@@ -1256,6 +1289,27 @@ def test_production_configuration_guard_and_forwarded_ip():
         assert get_client_ip(request) == "203.0.113.7"
     finally:
         settings.TRUST_PROXY_HEADERS = previous
+
+
+def test_logout_revokes_access_and_refresh_tokens():
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "superadmin@vemu.test", "password": "TestAdmin!2026"},
+    )
+    assert login.status_code == 200, login.text
+    session = login.json()
+    headers = {"Authorization": f"Bearer {session['access_token']}"}
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+
+    logout = client.post("/api/v1/auth/logout", headers=headers)
+    assert logout.status_code == 200, logout.text
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+
+    refreshed = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": session["refresh_token"]},
+    )
+    assert refreshed.status_code == 401
 
 
 if __name__ == "__main__":
@@ -1278,6 +1332,7 @@ if __name__ == "__main__":
         test_bulk_student_login_generation_end_to_end,
         test_clean_install_contains_no_demo_records,
         test_production_configuration_guard_and_forwarded_ip,
+        test_logout_revokes_access_and_refresh_tokens,
     ]
     for fn in tests:
         fn()

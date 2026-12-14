@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -18,6 +19,7 @@ from app.api.college_workflows import router as college_router
 from app.attendance.routes import router as attendance_router
 from app.coding.routes import router as coding_router
 from app.core.config import settings
+from app.database.db import db_session
 from app.database.init_db import initialize_database
 from app.examinations.routes import router as exam_router
 from app.middleware.security_middleware import SecurityHeadersAndRateLimitMiddleware
@@ -70,13 +72,46 @@ for r in (auth_router, public_router, student_router, academics_ext_router, coll
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     """Log unexpected failures and avoid leaking stack traces to clients."""
-    logger.exception("Unhandled error for %s %s", request.method, request.url.path)
+    request_id = getattr(request.state, "request_id", "")
+    logger.exception(
+        "Unhandled error for %s %s (request_id=%s)",
+        request.method,
+        request.url.path,
+        request_id,
+    )
     return JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error. Please try again later."},
+        content={
+            "detail": "Internal server error. Please try again later.",
+            "request_id": request_id,
+        },
     )
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "service": "vemu-aiml-backend", "environment": settings.ENVIRONMENT}
+    """Readiness probe: verifies the database and upload directory are usable."""
+    checks = {"database": "ok", "uploads": "ok"}
+    try:
+        with db_session() as conn:
+            conn.execute("SELECT 1").fetchone()
+    except Exception:
+        logger.exception("Health check: database is unavailable")
+        checks["database"] = "unavailable"
+
+    try:
+        if not settings.UPLOAD_DIR.is_dir() or not os.access(settings.UPLOAD_DIR, os.W_OK):
+            checks["uploads"] = "unwritable"
+    except OSError:
+        checks["uploads"] = "unwritable"
+
+    healthy = all(value == "ok" for value in checks.values())
+    payload = {
+        "status": "healthy" if healthy else "degraded",
+        "service": "vemu-aiml-backend",
+        "environment": settings.ENVIRONMENT,
+        "checks": checks,
+    }
+    if not healthy:
+        return JSONResponse(status_code=503, content=payload)
+    return payload

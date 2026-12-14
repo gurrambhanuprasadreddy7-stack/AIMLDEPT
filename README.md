@@ -5,7 +5,8 @@ A full-stack departmental public website and academic management ecosystem for t
 Institute of Technology.
 
 The repository contains a React/TypeScript frontend, a FastAPI backend, and a
-separate code-execution service. No Docker is required.
+separate code-execution service. Local development runs without Docker; production
+coding execution uses a locked-down Docker sandbox.
 
 ![VEMU AI&ML Platform overview](docs/vemu-aiml-platform-overview.jpeg)
 
@@ -54,7 +55,7 @@ a setup token.
 | --- | --- |
 | Frontend | React 18, TypeScript, Vite, Tailwind CSS |
 | Backend | Python, FastAPI, JWT, parameterized SQLite access |
-| Code execution | Separate FastAPI executor process; POSIX rlimits on Linux, Windows Job Objects for local development |
+| Code execution | Separate FastAPI executor; Docker sandbox in production, process limits for local development |
 | Exports | openpyxl (Excel), ReportLab (PDF) |
 | Fonts | Self-hosted Inter and Poppins WOFF2 files |
 | Editor | Monaco bundled locally and lazy-loaded with the exam pages |
@@ -130,7 +131,7 @@ Linux/macOS:
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env
 # Edit .env and replace every CHANGE_ME value
 python app/database/init_db.py
@@ -203,7 +204,7 @@ builds its own isolated fixtures and never touches the development database.
 The equivalent API call is documented in
 [`docs/DEPLOYMENT_GODADDY.md`](docs/DEPLOYMENT_GODADDY.md).
 
-## Deploy on Render (no Docker)
+## Deploy on Render (coding disabled)
 
 The repository includes a Render Blueprint ([`render.yaml`](render.yaml)) that
 creates two native services:
@@ -212,48 +213,81 @@ creates two native services:
   persistent disk.
 - **`vemu-aiml-web`** — React/Vite static site served from Render's CDN.
 
+Coding execution is disabled in this Blueprint because Render's native runtime
+cannot provide the required Docker sandbox. Use the Docker/VPS deployment to
+enable C, Python, and Java submissions.
+
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy957-svg/vemu-AI-ML)
 
 A persistent disk requires a paid Render instance (about $7/month); the static
 site is free. See [Deploy on Render](docs/DEPLOY_RENDER.md) for the first-admin
-setup, environment variables, custom domains, backups, code-execution limits,
+setup, environment variables, custom domains, backups, and coding status
 and troubleshooting.
 
 ## Production safeguards
 
 - With `ENVIRONMENT=production`, the API refuses to start if `JWT_SECRET_KEY`,
   `ADMIN_SETUP_TOKEN`, or `EXECUTOR_SHARED_SECRET` is still a placeholder or is
-  too short. API docs and the OpenAPI schema are disabled.
+  too short, if CORS contains `*`, if alert delivery is misconfigured, or if the
+  executor is not explicitly sandboxed. API docs and the OpenAPI schema are
+  disabled.
+- JWTs carry a per-user `token_version`. Password changes, admin resets, and
+  explicit logout revoke every previously issued access and refresh token.
 - Rate limits apply to `/api/` traffic only; health checks and uploaded media do
   not consume a client's per-minute budget.
-- Every upload path enforces `MAX_UPLOAD_MB` while streaming the body, so a
-  large request cannot exhaust API memory.
-- The backend sends HSTS, `nosniff`, frame-denial, referrer, and permissions
-  headers. Authenticated API responses are marked `no-store`.
+- Every upload path enforces `MAX_UPLOAD_MB` while streaming the body and
+  validates file signatures against the extension, so renamed executables and
+  oversized requests are rejected.
+- Portal-only documents are streamed through authorized endpoints; only
+  `/uploads/images` is public.
+- The backend sends HSTS, CSP, `nosniff`, frame-denial, referrer, permissions,
+  and request-ID headers. Authenticated API responses are marked `no-store`.
+- `backup_cli.py` takes a consistent, checksummed SQLite + uploads archive,
+  verifies it, applies retention, and supports a guarded restore.
+- SMS/WhatsApp/email dispatches are signed and POSTed to a relay. Production
+  returns `503` instead of reporting a local-only dispatch as delivered.
 - The executor reads the same `backend/.env` as the API, uses a constant-time
-  secret comparison, and caps simultaneous executions with
-  `EXECUTOR_MAX_CONCURRENCY`.
+  secret comparison, caps concurrency, caps output size, and runs production
+  code in Docker with no network, a read-only root filesystem, dropped
+  capabilities, and memory/PID/CPU limits.
+- `.github/workflows/ci.yml` runs the backend suite, `pip check`, the frontend
+  type-check/build, and repository hygiene checks on every push.
 
 ## Code execution requirements
 
-The executor deliberately refuses to run a language when its toolchain is absent:
+Production uses the Docker sandbox. Build it once on the execution host:
 
-| Language | Required command | Notes |
-| --- | --- | --- |
-| Python 3 | `python` / `python3` | Uses the base interpreter and standard library |
-| C | `gcc` (or `cc`) | GCC must be installed and on `PATH` |
-| Java | `javac` and `java` | A JDK is required, not just a JRE |
+```bash
+docker build -t vemu-executor:latest backend/executor
+```
 
-Verification on the current Windows development host:
-- Python and Java execution pass.
-- C returns a clear `INTERNAL_EVALUATION_ERROR` because GCC is not installed.
-- Install GCC (for example MSYS2/MinGW-w64 or the Visual Studio C toolchain with
-  a `gcc` shim) to verify C locally.
+The image contains Python 3, GCC, and a full JDK. Set
+`EXECUTOR_SANDBOX=docker`; production refuses `auto` and refuses the unsandboxed
+process runner unless `EXECUTOR_ALLOW_UNSANDBOXED=true` is set explicitly.
 
-Security caveat: the Windows Job Object implementation is a local-development
-fallback. The POSIX rlimit path is the intended production control, but no sandbox
-should be described as production-audited until it has been tested on the actual
-deployment host. Never expose the executor port publicly.
+For local development, `EXECUTOR_SANDBOX=auto` uses Docker when the daemon is
+reachable and otherwise falls back to the process runner (POSIX rlimits or
+Windows Job Objects). The fallback is for development only. If the executor is
+unavailable in production, coding submissions fail closed with a clear error
+instead of silently running outside the sandbox.
+
+Never expose port 8100 publicly.
+
+## Backups
+
+```bash
+cd backend
+python backup_cli.py create          # consistent DB snapshot + uploads, verified
+python backup_cli.py list
+python backup_cli.py verify backups/vemu-backup-YYYYMMDD-HHMMSS.zip
+python backup_cli.py prune --days 30
+python backup_cli.py restore backups/vemu-backup-YYYYMMDD-HHMMSS.zip --force
+```
+
+Stop the API and executor before restoring. The restore keeps the previous
+database as `*.pre-restore`. A daily systemd timer is provided in `deploy/`.
+Super Admins can also create and download archives from `/api/v1/admin/backups`.
+Keep a copy off the server; a backup on the same disk does not survive disk loss.
 
 ## Verification
 
@@ -268,12 +302,12 @@ cd frontend
 npm run build
 ```
 
-At the last verification on this machine: **18 backend tests passed** and the
+At the last verification on this machine: **29 backend tests passed** and the
 frontend production build succeeded without errors or warnings. The suite
-includes a clean-install test that asserts the default database contains zero
-users, faculty, students, questions, coding problems, and contact enquiries.
-Monaco is bundled locally and isolated in a lazy-loaded exam chunk, so the built
-site is self-contained and makes no external CDN requests.
+includes clean-install, production-configuration, upload-signature, backup,
+webhook-signing, session-revocation, and Docker-command tests. Monaco is bundled
+locally and isolated in a lazy-loaded exam chunk, so the built site is
+self-contained and makes no external CDN requests.
 
 ## Self-hosted assets and privacy
 

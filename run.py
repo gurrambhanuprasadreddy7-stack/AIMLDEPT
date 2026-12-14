@@ -106,7 +106,7 @@ def ensure_backend() -> Path:
             str(python),
             "-c",
             "import fastapi, uvicorn, multipart, openpyxl, reportlab, "
-            "pdfplumber, docx, psycopg2",
+            "pdfplumber, docx",
         ],
         cwd=str(BACKEND),
         stdout=subprocess.DEVNULL,

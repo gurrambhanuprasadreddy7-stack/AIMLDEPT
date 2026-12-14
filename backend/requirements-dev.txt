@@ -1,0 +1,5 @@
+# Development and CI-only dependencies.
+-r requirements.txt
+# Starlette's TestClient uses httpx2 when available and deprecates httpx.
+httpx2==2.18.1
+pytest==9.2.0
