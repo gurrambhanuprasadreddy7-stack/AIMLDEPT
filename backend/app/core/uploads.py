@@ -66,11 +66,11 @@ def _zip_office_type(content: bytes) -> str | None:
         return None
     if "[Content_Types].xml" not in names:
         return None
-    if any(name.startswith("word/") for name in names):
+    if "word/document.xml" in names:
         return "docx"
-    if any(name.startswith("xl/") for name in names):
+    if "xl/workbook.xml" in names:
         return "xlsx"
-    if any(name.startswith("ppt/") for name in names):
+    if "ppt/presentation.xml" in names:
         return "pptx"
     return None
 

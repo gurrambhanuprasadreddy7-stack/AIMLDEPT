@@ -38,12 +38,19 @@ export function getAccessToken(): string | null {
   return localStorage.getItem("vemu_access_token");
 }
 
+// Incremented whenever credentials are cleared. An in-flight refresh compares
+// this value before storing its result, so signing out cannot be undone by a
+// refresh response that arrives a moment later.
+let tokenEpoch = 0;
+
 export function setTokens(access: string, refresh?: string) {
+  tokenEpoch += 1;
   localStorage.setItem("vemu_access_token", access);
   if (refresh) localStorage.setItem("vemu_refresh_token", refresh);
 }
 
 export function clearTokens() {
+  tokenEpoch += 1;
   localStorage.removeItem("vemu_access_token");
   localStorage.removeItem("vemu_refresh_token");
 }
@@ -56,6 +63,7 @@ let refreshPromise: Promise<boolean> | null = null;
 async function tryRefresh(): Promise<boolean> {
   if (!refreshPromise) {
     refreshPromise = (async () => {
+      const epoch = tokenEpoch;
       const refresh = localStorage.getItem("vemu_refresh_token");
       if (!refresh) return false;
       try {
@@ -75,6 +83,8 @@ async function tryRefresh(): Promise<boolean> {
           clearTokens();
           return false;
         }
+        // Signing out while this request was in flight wins.
+        if (epoch !== tokenEpoch) return false;
         setTokens(data.access_token, data.refresh_token);
         return true;
       } catch {

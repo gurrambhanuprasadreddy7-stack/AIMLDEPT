@@ -285,7 +285,8 @@ python backup_cli.py restore backups/vemu-backup-YYYYMMDD-HHMMSS.zip --force
 ```
 
 Stop the API and executor before restoring. The restore keeps the previous
-database as `*.pre-restore`. A daily systemd timer is provided in `deploy/`.
+database as `*.pre-restore` and the previous uploads as `uploads.pre-restore`.
+A daily systemd timer is provided in `deploy/`.
 Super Admins can also create and download archives from `/api/v1/admin/backups`.
 Keep a copy off the server; a backup on the same disk does not survive disk loss.
 
@@ -302,7 +303,7 @@ cd frontend
 npm run build
 ```
 
-At the last verification on this machine: **29 backend tests passed** and the
+At the last verification on this machine: **30 backend tests passed** and the
 frontend production build succeeded without errors or warnings. The suite
 includes clean-install, production-configuration, upload-signature, backup,
 webhook-signing, session-revocation, and Docker-command tests. Monaco is bundled

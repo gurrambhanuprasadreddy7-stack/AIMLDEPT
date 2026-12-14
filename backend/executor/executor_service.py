@@ -110,19 +110,34 @@ _EXECUTION_SLOTS = threading.BoundedSemaphore(EXECUTOR_MAX_CONCURRENCY)
 
 _DOCKER_AVAILABLE: Optional[bool] = None
 _DOCKER_IMAGE_AVAILABLE: Optional[bool] = None
+_DOCKER_CHECKED_AT = 0.0
+_DOCKER_IMAGE_CHECKED_AT = 0.0
+# Docker Desktop or the daemon can be restarted while the executor keeps
+# running. Cache probes briefly so a transient outage heals without a restart,
+# but do not pay for a `docker info` call on every health check.
+_DOCKER_CHECK_TTL_SECONDS = 20.0
 _DOCKER_LOCK = threading.Lock()
 
 
 def _docker_available() -> bool:
-    """Check the Docker daemon once per process (the binary alone is not enough)."""
-    global _DOCKER_AVAILABLE
-    if _DOCKER_AVAILABLE is not None:
+    """Check the Docker daemon (the binary alone is not enough)."""
+    global _DOCKER_AVAILABLE, _DOCKER_CHECKED_AT
+    now = time.time()
+    if (
+        _DOCKER_AVAILABLE is not None
+        and now - _DOCKER_CHECKED_AT < _DOCKER_CHECK_TTL_SECONDS
+    ):
         return _DOCKER_AVAILABLE
     with _DOCKER_LOCK:
-        if _DOCKER_AVAILABLE is not None:
+        now = time.time()
+        if (
+            _DOCKER_AVAILABLE is not None
+            and now - _DOCKER_CHECKED_AT < _DOCKER_CHECK_TTL_SECONDS
+        ):
             return _DOCKER_AVAILABLE
         if not shutil.which("docker"):
             _DOCKER_AVAILABLE = False
+            _DOCKER_CHECKED_AT = now
             return False
         try:
             probe = subprocess.run(
@@ -134,16 +149,25 @@ def _docker_available() -> bool:
             _DOCKER_AVAILABLE = probe.returncode == 0
         except (OSError, subprocess.SubprocessError):
             _DOCKER_AVAILABLE = False
+        _DOCKER_CHECKED_AT = now
         return _DOCKER_AVAILABLE
 
 
 def _docker_image_available() -> bool:
     """Check that the configured sandbox image exists (auto mode only)."""
-    global _DOCKER_IMAGE_AVAILABLE
-    if _DOCKER_IMAGE_AVAILABLE is not None:
+    global _DOCKER_IMAGE_AVAILABLE, _DOCKER_IMAGE_CHECKED_AT
+    now = time.time()
+    if (
+        _DOCKER_IMAGE_AVAILABLE is not None
+        and now - _DOCKER_IMAGE_CHECKED_AT < _DOCKER_CHECK_TTL_SECONDS
+    ):
         return _DOCKER_IMAGE_AVAILABLE
     with _DOCKER_LOCK:
-        if _DOCKER_IMAGE_AVAILABLE is not None:
+        now = time.time()
+        if (
+            _DOCKER_IMAGE_AVAILABLE is not None
+            and now - _DOCKER_IMAGE_CHECKED_AT < _DOCKER_CHECK_TTL_SECONDS
+        ):
             return _DOCKER_IMAGE_AVAILABLE
         try:
             probe = subprocess.run(
@@ -155,6 +179,7 @@ def _docker_image_available() -> bool:
             _DOCKER_IMAGE_AVAILABLE = probe.returncode == 0
         except (OSError, subprocess.SubprocessError):
             _DOCKER_IMAGE_AVAILABLE = False
+        _DOCKER_IMAGE_CHECKED_AT = now
         return _DOCKER_IMAGE_AVAILABLE
 
 
@@ -602,6 +627,7 @@ def _docker_base_args(name: str, workdir: str, memory_limit_mb: int) -> list[str
         "ALL",
         "--security-opt",
         "no-new-privileges",
+        "--init",
         "--pids-limit",
         "64",
         f"--memory={max(64, memory_limit_mb)}m",
@@ -648,9 +674,11 @@ def _run_docker(
     name = f"vemu-exec-{uuid.uuid4().hex[:16]}"
 
     # The container user must be able to read sources and write compiled output.
+    # A root-run service maps the container to `nobody`, which needs a writable
+    # directory; otherwise the same host UID owns the 0700 temp workspace.
     if not IS_WINDOWS:  # pragma: no cover - POSIX only
         try:
-            os.chmod(cwd, 0o777)
+            os.chmod(cwd, 0o777 if os.getuid() == 0 else 0o700)
         except OSError:
             pass
 

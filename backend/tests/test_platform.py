@@ -58,6 +58,15 @@ def test_public_website_routes_and_contact():
     assert health.headers.get("X-Request-ID")
     assert "default-src 'none'" in health.headers.get("Content-Security-Policy", "")
 
+    # The interactive development docs need a docs-only policy that permits
+    # Swagger UI's CDN bundle; every other response keeps the locked-down one.
+    docs = client.get("/api/docs")
+    assert docs.status_code == 200
+    docs_csp = docs.headers.get("Content-Security-Policy", "")
+    assert "https://cdn.jsdelivr.net" in docs_csp
+    assert "'unsafe-inline'" in docs_csp
+    assert "cdn.jsdelivr.net" in docs.text
+
     # Submit contact enquiry
     enq = client.post(
         "/api/v1/public/contact",

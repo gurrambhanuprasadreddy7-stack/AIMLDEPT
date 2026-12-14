@@ -88,6 +88,7 @@ EXECUTOR_SHARED_SECRET=<long random value>
 EXECUTOR_MAX_CONCURRENCY=2
 EXECUTOR_SANDBOX=docker
 EXECUTOR_DOCKER_IMAGE=vemu-executor:latest
+CODING_EXECUTION_ENABLED=true
 SQLITE_PATH=/var/lib/vemu-aiml/vemu_aiml.db
 UPLOAD_DIR=/var/lib/vemu-aiml/uploads
 BACKUP_DIR=/var/backups/vemu-aiml
@@ -266,9 +267,9 @@ fallback so every non-file route returns `index.html`:
 The build is self-contained: Inter/Poppins fonts and Monaco Editor are bundled
 locally, and the site makes no external font or editor-CDN requests. Serve it
 with the security headers in `deploy/nginx-frontend-security.conf` (or the
-equivalent headers in your static host). Update `connect-src` and `img-src` in
-that policy if the API hostname differs, and keep `worker-src 'self' blob:` so
-Monaco's language workers continue to load.
+equivalent headers in your static host). Update `connect-src`, `img-src`, and
+`media-src` in that policy if the API hostname differs, and keep
+`worker-src 'self' blob:` so Monaco's language workers continue to load.
 
 ## 6. GoDaddy DNS
 
@@ -364,10 +365,11 @@ sudo systemctl start vemu-backend vemu-executor
 curl https://api-aiml.vemu.org/health
 ```
 
-Restore keeps the previous database as `vemu_aiml.db.pre-restore`. Always stop
-both services before restoring; replacing a live SQLite database can corrupt
-open transactions. Super Admins can also create, verify, and download backups
-from `/api/v1/admin/backups`, but restore is intentionally CLI-only.
+Restore keeps the previous database as `vemu_aiml.db.pre-restore` and the
+previous uploads as `uploads.pre-restore`. Always stop both services before
+restoring; replacing a live SQLite database can corrupt open transactions.
+Super Admins can also create, verify, and download backups from
+`/api/v1/admin/backups`, but restore is intentionally CLI-only.
 
 ## 9. SMS, WhatsApp, and email delivery
 

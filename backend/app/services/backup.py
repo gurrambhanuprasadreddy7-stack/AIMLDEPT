@@ -7,8 +7,8 @@ The backup format is a ZIP archive containing:
     uploads/...            uploaded images and documents
 
 Restore validates every path, the archive size, and the database checksum
-before replacing anything, and keeps a ``.pre-restore`` copy of the current
-database. Restores must be run while the API and executor are stopped.
+before replacing anything, and keeps ``.pre-restore`` copies of the current
+database and uploads. Restores must be run while the API and executor are stopped.
 """
 from __future__ import annotations
 
@@ -132,6 +132,11 @@ def create_backup(
 
     # Verify the archive immediately; a corrupt backup is worse than no backup.
     verify_backup(archive)
+    try:
+        # The archive contains the full institutional data set.
+        archive.chmod(0o600)
+    except OSError:
+        pass
     _apply_retention(target_dir, keep_days)
     return archive
 
@@ -184,13 +189,33 @@ def verify_backup(archive: Path) -> dict:
             manifest = json.loads(bundle.read(MANIFEST_NAME).decode("utf-8"))
             if not isinstance(manifest, dict) or manifest.get("format") != 1:
                 raise BackupError("Unsupported backup format.")
+            upload_infos = [
+                info
+                for info in infos
+                if info.filename.startswith(UPLOAD_PREFIX) and not info.is_dir()
+            ]
+            upload_meta = manifest.get("uploads")
+            if not isinstance(upload_meta, dict):
+                raise BackupError("Backup manifest is missing upload metadata.")
+            if upload_meta.get("files") != len(upload_infos) or upload_meta.get(
+                "bytes"
+            ) != sum(info.file_size for info in upload_infos):
+                raise BackupError("Backup upload manifest does not match its contents.")
+            try:
+                corrupted = bundle.testzip()
+            except (zipfile.BadZipFile, RuntimeError) as exc:
+                raise BackupError("Backup archive is corrupt.") from exc
+            if corrupted:
+                raise BackupError(f"Backup member failed its CRC check: {corrupted}")
             digest = hashlib.sha256()
             size = 0
             with bundle.open(DATABASE_NAME) as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
                     size += len(chunk)
-            expected = manifest.get("database", {})
+            expected = manifest.get("database")
+            if not isinstance(expected, dict):
+                raise BackupError("Backup manifest is missing database metadata.")
             if size != expected.get("size") or digest.hexdigest() != expected.get("sha256"):
                 raise BackupError("Backup database checksum does not match its manifest.")
             return manifest
@@ -198,6 +223,8 @@ def verify_backup(archive: Path) -> dict:
         raise BackupError("Backup is not a valid ZIP archive.") from exc
     except json.JSONDecodeError as exc:
         raise BackupError("Backup manifest is not valid JSON.") from exc
+    except UnicodeDecodeError as exc:
+        raise BackupError("Backup manifest is not valid UTF-8 JSON.") from exc
 
 
 def restore_backup(
@@ -248,11 +275,14 @@ def restore_backup(
             Path(str(database) + suffix).unlink(missing_ok=True)
 
         restored_uploads = extract_root / "uploads"
-        # A restore must reproduce the snapshot exactly. Remove the live uploads
-        # (the CLI requires force and stopped services) even when the snapshot
-        # contained no files, so stale media cannot survive a rollback.
+        # A restore must reproduce the snapshot exactly. Preserve the previous
+        # upload directory as a fallback, then replace it (the CLI requires
+        # force and stopped services).
+        uploads_pre_restore = uploads.with_name(uploads.name + ".pre-restore")
         if uploads.exists() and force:
-            shutil.rmtree(uploads)
+            if uploads_pre_restore.exists():
+                shutil.rmtree(uploads_pre_restore)
+            shutil.move(str(uploads), str(uploads_pre_restore))
         uploads.mkdir(parents=True, exist_ok=True)
         if restored_uploads.is_dir():
             shutil.copytree(restored_uploads, uploads, dirs_exist_ok=True)

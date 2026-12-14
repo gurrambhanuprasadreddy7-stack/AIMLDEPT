@@ -178,7 +178,7 @@ def test_upload_signature_validation():
 def test_docx_detection_and_validation():
     import io
 
-    from app.core.uploads import validate_upload_content
+    from app.core.uploads import UploadValidationError, validate_upload_content
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -188,6 +188,14 @@ def test_docx_detection_and_validation():
         validate_upload_content(buffer.getvalue(), "paper.docx", allowed={"docx"})
         == "docx"
     )
+
+    # A ZIP that merely contains a `word/` entry is not a Word document.
+    lookalike = io.BytesIO()
+    with zipfile.ZipFile(lookalike, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/payload.exe", b"MZ")
+    with pytest.raises(UploadValidationError, match="does not match"):
+        validate_upload_content(lookalike.getvalue(), "paper.docx", allowed={"docx"})
 
 
 def test_backup_rejects_duplicate_entries(tmp_path: Path):
@@ -213,6 +221,26 @@ def test_backup_rejects_duplicate_entries(tmp_path: Path):
             bundle.writestr("database.sqlite", b"two")
     with pytest.raises(BackupError, match="duplicate"):
         verify_backup(duplicate)
+
+
+def test_backup_rejects_malformed_manifest_metadata(tmp_path: Path):
+    from app.services.backup import BackupError, verify_backup
+
+    for index, uploads in enumerate(("not-a-dict", None)):
+        manifest = json.dumps(
+            {
+                "format": 1,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "database": {"name": "database.sqlite", "size": 3, "sha256": ""},
+                "uploads": uploads,
+            }
+        )
+        archive = tmp_path / f"malformed-{index}.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("manifest.json", manifest)
+            bundle.writestr("database.sqlite", b"one")
+        with pytest.raises(BackupError, match="upload metadata"):
+            verify_backup(archive)
 
 
 def test_restore_replaces_uploads_with_the_snapshot(tmp_path: Path):
@@ -249,6 +277,8 @@ def test_restore_replaces_uploads_with_the_snapshot(tmp_path: Path):
     assert target_uploads.is_dir()
     assert not stale.exists()
     assert list(target_uploads.iterdir()) == []
+    preserved = tmp_path / "restored-uploads.pre-restore" / "stale.png"
+    assert preserved.read_bytes() == b"old data"
 
 
 def test_executor_docker_execution_uses_container_paths(monkeypatch):
@@ -309,8 +339,32 @@ def test_executor_docker_command_is_locked_down():
     assert "--read-only" in joined
     assert "--cap-drop ALL" in joined
     assert "no-new-privileges" in joined
+    assert "--init" in args
     assert "--pids-limit 64" in joined
     assert "--memory=256m" in joined
     assert "--cpus=1" in joined
     assert "/workspace" in joined
     assert args[-1] == "vemu-executor:latest"
+
+
+def test_docker_probe_recovers_after_a_transient_failure(monkeypatch):
+    import executor.executor_service as service
+
+    monkeypatch.setattr(service, "_DOCKER_AVAILABLE", None)
+    monkeypatch.setattr(service, "_DOCKER_CHECKED_AT", 0.0)
+    monkeypatch.setattr(service.shutil, "which", lambda _name: "docker")
+
+    returncodes = iter([1, 0])
+
+    def fake_run(*_args, **_kwargs):
+        return service.subprocess.CompletedProcess(
+            args=["docker"], returncode=next(returncodes), stdout="", stderr=""
+        )
+
+    monkeypatch.setattr(service.subprocess, "run", fake_run)
+
+    assert service._docker_available() is False
+    # Simulate the cache expiring. A daemon that starts later must be
+    # rediscovered without restarting the executor service.
+    monkeypatch.setattr(service, "_DOCKER_CHECKED_AT", 0.0)
+    assert service._docker_available() is True
