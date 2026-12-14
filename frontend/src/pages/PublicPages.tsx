@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { API_BASE, apiRequest } from "../services/api";
+import { API_BASE, apiRequest, assetUrl } from "../services/api";
 import { usePageMeta } from "../hooks/usePageMeta";
 import { FadeInSection, StaggerGrid, StaggerItem } from "../components/MotionWrappers";
 import campusPhotoUrl from "../assets/vemu-campus.jpeg";
@@ -260,7 +260,7 @@ export const FacultyPage: React.FC = () => {
               <Link to={`/faculty/${f.id}`} className="card-university group block h-full">
                 <div className="flex items-center gap-4">
                   <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-full bg-lightblue font-heading text-xl font-bold text-navy ring-2 ring-transparent transition-all duration-300 group-hover:ring-royal/30">
-                    {f.photo_url ? <img src={f.photo_url} alt={f.name} className="h-16 w-16 rounded-full object-cover transition duration-500 group-hover:scale-105" /> : f.name.slice(0, 2).toUpperCase()}
+                    {f.photo_url ? <img src={assetUrl(f.photo_url)} alt={f.name} className="h-16 w-16 rounded-full object-cover transition duration-500 group-hover:scale-105" /> : f.name.slice(0, 2).toUpperCase()}
                   </div>
                   <div>
                     <h3 className="font-heading text-base font-bold text-navy group-hover:text-royal">{f.name}</h3>
@@ -350,7 +350,7 @@ export const LaboratoriesPage: React.FC = () => {
                 <div className="h-44 w-full overflow-hidden bg-bggray">
                   {lab.photo_url ? (
                     <img
-                      src={lab.photo_url}
+                      src={assetUrl(lab.photo_url)}
                       alt={lab.name}
                       loading="lazy"
                       className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.06]"
@@ -444,7 +444,7 @@ export const LaboratoryDetailPage: React.FC = () => {
             <div className="overflow-hidden rounded-2xl border border-line bg-white shadow-sm">
               <div className="overflow-hidden">
                 {lab.photo_url ? (
-                  <img src={lab.photo_url} alt={lab.name} className="h-72 w-full object-cover transition duration-700 hover:scale-105 sm:h-96" />
+                  <img src={assetUrl(lab.photo_url)} alt={lab.name} className="h-72 w-full object-cover transition duration-700 hover:scale-105 sm:h-96" />
                 ) : (
                   <div className="flex h-72 flex-col items-center justify-center bg-bggray px-6 text-center sm:h-96">
                     <FlaskConical className="h-10 w-10 text-royal/50 animate-float" />
@@ -774,7 +774,7 @@ export const GalleryPage: React.FC = () => {
                   <StaggerItem key={it.id}>
                     <button onClick={() => { setLightbox(it); setZoomed(false); }} className="card-university !p-0 overflow-hidden text-left group h-full w-full">
                       <div className="overflow-hidden">
-                        <img src={it.media_url} alt={it.title} loading="lazy" className="h-52 w-full object-cover transition duration-500 group-hover:scale-105" />
+                        <img src={assetUrl(it.media_url)} alt={it.title} loading="lazy" className="h-52 w-full object-cover transition duration-500 group-hover:scale-105" />
                       </div>
                       <div className="p-4">
                         <div className="text-xs font-semibold text-royal">{it.category}</div>
@@ -807,7 +807,7 @@ export const GalleryPage: React.FC = () => {
                 {videos.map((vid) => (
                   <StaggerItem key={vid.id}>
                     <div className="card-university !p-0 overflow-hidden h-full">
-                      <video src={vid.media_url} controls preload="metadata" className="h-64 w-full bg-black object-cover" />
+                      <video src={assetUrl(vid.media_url)} controls preload="metadata" className="h-64 w-full bg-black object-cover" />
                       <div className="p-4 flex items-center justify-between gap-2">
                         <div>
                           <div className="text-xs font-semibold text-royal">{vid.category}</div>
@@ -859,10 +859,10 @@ export const GalleryPage: React.FC = () => {
               </div>
               <div className="max-h-[75vh] overflow-auto flex justify-center bg-slate-950 rounded-lg">
                 {lightbox.media_type === "VIDEO" ? (
-                  <video src={lightbox.media_url} controls autoPlay className="max-h-[72vh] w-full" />
+                  <video src={assetUrl(lightbox.media_url)} controls autoPlay className="max-h-[72vh] w-full" />
                 ) : (
                   <img
-                    src={lightbox.media_url}
+                    src={assetUrl(lightbox.media_url)}
                     alt={lightbox.title}
                     onClick={() => setZoomed(!zoomed)}
                     className={`cursor-zoom-in transition-transform duration-200 ${zoomed ? "scale-150" : "max-h-[72vh] object-contain"}`}

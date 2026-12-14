@@ -203,6 +203,22 @@ builds its own isolated fixtures and never touches the development database.
 The equivalent API call is documented in
 [`docs/DEPLOYMENT_GODADDY.md`](docs/DEPLOYMENT_GODADDY.md).
 
+## Deploy on Render (no Docker)
+
+The repository includes a Render Blueprint ([`render.yaml`](render.yaml)) that
+creates two native services:
+
+- **`vemu-aiml-api`** — FastAPI backend with SQLite and uploads on a 1 GB
+  persistent disk.
+- **`vemu-aiml-web`** — React/Vite static site served from Render's CDN.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy957-svg/vemu-AI-ML)
+
+A persistent disk requires a paid Render instance (about $7/month); the static
+site is free. See [Deploy on Render](docs/DEPLOY_RENDER.md) for the first-admin
+setup, environment variables, custom domains, backups, code-execution limits,
+and troubleshooting.
+
 ## Code execution requirements
 
 The executor deliberately refuses to run a language when its toolchain is absent:
@@ -267,6 +283,7 @@ for details.
 
 ## Documentation
 
+- [Deploy on Render (no Docker)](docs/DEPLOY_RENDER.md)
 - [Production deployment and GoDaddy DNS](docs/DEPLOYMENT_GODADDY.md)
 - `backend/.env.example` — backend configuration template
 - `frontend/.env.example` — frontend API base URL template

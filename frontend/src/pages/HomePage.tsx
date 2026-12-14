@@ -19,7 +19,7 @@ import {
   Sparkles,
   Users
 } from "lucide-react";
-import { apiRequest } from "../services/api";
+import { apiRequest, assetUrl } from "../services/api";
 import { FadeInSection, StaggerGrid, StaggerItem } from "../components/MotionWrappers";
 import { AnimatedStatCard, type StatTone } from "../components/AnimatedStatCard";
 import campusPhotoUrl from "../assets/vemu-campus.jpeg";
@@ -57,7 +57,8 @@ export const HomePage: React.FC = () => {
   const stats = cfg.statistics || {};
   const about = cfg.about || {};
   const live = overview?.live_counts || {};
-  const heroUrl = (!customHeroFailed && cfg.hero_image_url) || campusPhotoUrl;
+  const customHeroUrl = cfg.hero_image_url ? assetUrl(cfg.hero_image_url) : "";
+  const heroUrl = (!customHeroFailed && customHeroUrl) || campusPhotoUrl;
   const announcements = overview?.announcements || [];
   const upcomingEvents = overview?.upcoming_events || [];
 
@@ -608,13 +609,13 @@ export const HomePage: React.FC = () => {
                   >
                     {item.media_type === "VIDEO" ? (
                       <video
-                        src={item.media_url}
+                        src={assetUrl(item.media_url)}
                         preload="metadata"
                         className="h-52 w-full bg-black object-cover transition duration-300 group-hover:scale-[1.02]"
                       />
                     ) : (
                       <img
-                        src={item.media_url}
+                        src={assetUrl(item.media_url)}
                         alt={item.title}
                         loading="lazy"
                         className="h-52 w-full object-cover transition duration-300 group-hover:scale-[1.02]"

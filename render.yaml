@@ -1,0 +1,79 @@
+# Render Blueprint for the VEMU AI&ML platform (native runtimes, no Docker).
+#
+# Two services:
+#   - vemu-aiml-api  FastAPI backend with a persistent disk (SQLite + uploads)
+#   - vemu-aiml-web  React/Vite static site (CDN)
+#
+# The API service runs the isolated code executor as a subprocess fallback, so
+# Python and C submissions work out of the box on Render's native runtime
+# (gcc is preinstalled). Java requires a JDK, which Render's native runtimes do
+# not provide; see docs/DEPLOY_RENDER.md.
+#
+# The service names determine the URLs used below. If Render reports that a
+# name is unavailable, change the names and update CORS_ORIGINS and
+# VITE_API_BASE_URL to match.
+services:
+  - type: web
+    name: vemu-aiml-api
+    runtime: python
+    rootDir: backend
+    plan: 0.5c-512mb
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.9
+      - key: ENVIRONMENT
+        value: production
+      # Render terminates TLS and forwards the real client IP. Needed for
+      # per-IP rate limiting and login lockouts.
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: SQLITE_PATH
+        value: /var/data/vemu_aiml.db
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      # Browser origin of the static site. Add custom domains here too.
+      - key: CORS_ORIGINS
+        value: https://vemu-aiml-web.onrender.com
+      # Generated once, then stored in the Render Dashboard. Read the
+      # ADMIN_SETUP_TOKEN there to create the first Super Admin.
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_SETUP_TOKEN
+        generateValue: true
+      - key: EXECUTOR_SHARED_SECRET
+        generateValue: true
+    disk:
+      name: vemu-data
+      mountPath: /var/data
+      sizeGB: 1
+
+  - type: web
+    name: vemu-aiml-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      # Embedded into the bundle at build time. Rebuild if the API URL changes.
+      - key: VITE_API_BASE_URL
+        value: https://vemu-aiml-api.onrender.com
+    routes:
+      # SPA history fallback for React Router.
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin

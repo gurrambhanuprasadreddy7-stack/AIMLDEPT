@@ -13,6 +13,27 @@ function withApiVersion(base: string): string {
 
 const API_BASE = withApiVersion(configuredApiBase);
 
+const API_ORIGIN = (() => {
+  if (!configuredApiBase) return "";
+  try {
+    return new URL(configuredApiBase).origin;
+  } catch {
+    return "";
+  }
+})();
+
+/**
+ * Resolve API-served file paths (for example /uploads/images/...) against the
+ * API origin. When the frontend and API share an origin this is a no-op.
+ * Absolute, protocol-relative, data, and blob URLs are returned unchanged.
+ */
+export function assetUrl(url?: string | null): string {
+  if (!url) return "";
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url)) return url;
+  if (!url.startsWith("/") || !API_ORIGIN) return url;
+  return `${API_ORIGIN}${url}`;
+}
+
 export function getAccessToken(): string | null {
   return localStorage.getItem("vemu_access_token");
 }
@@ -75,11 +96,11 @@ export async function apiRequest<T = any>(path: string, options: RequestInit = {
 export async function downloadOneTimeFile(url: string, filename: string) {
   const token = getAccessToken();
   // The API returns either an absolute URL or a path such as
-  // /api/v1/admin/...; resolving against the current origin keeps one-time
-  // downloads working on phones and other LAN devices.
+  // /api/v1/admin/...; resolve relative paths against the API origin so
+  // one-time downloads work when the frontend and API use different origins.
   const absoluteUrl = /^https?:\/\//i.test(url)
     ? url
-    : new URL(url, window.location.origin).toString();
+    : new URL(assetUrl(url), window.location.origin).toString();
   const res = await fetch(absoluteUrl, {
     cache: "no-store",
     headers: token ? { Authorization: `Bearer ${token}` } : {}
