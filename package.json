@@ -1,0 +1,12 @@
+{
+  "name": "vemu-aiml-platform",
+  "private": true,
+  "description": "Development helper scripts for the VEMU AI&ML platform. The React app lives in frontend/ and the FastAPI app in backend/.",
+  "scripts": {
+    "dev": "node ./dev.mjs",
+    "start": "node ./dev.mjs",
+    "build": "npm --prefix frontend run build",
+    "preview": "npm --prefix frontend run preview",
+    "frontend:dev": "npm --prefix frontend run dev"
+  }
+}

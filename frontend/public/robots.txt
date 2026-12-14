@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /student/
+Disallow: /faculty/
+Disallow: /hod/
+Disallow: /admin/
+Disallow: /placement-coordinator/
+Disallow: /login
+
+Sitemap: https://aiml.vemu.org/sitemap.xml

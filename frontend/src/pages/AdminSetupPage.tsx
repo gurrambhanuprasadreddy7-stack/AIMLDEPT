@@ -1,0 +1,189 @@
+import React, { useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
+import { apiRequest } from "../services/api";
+import { usePageMeta } from "../hooks/usePageMeta";
+import { VemuLogo } from "../components/VemuLogo";
+
+export const AdminSetupPage: React.FC = () => {
+  usePageMeta({
+    title: "First Administrator Setup — VEMU AI&ML",
+    description: "Secure one-time Super Admin bootstrap for the VEMU AI&ML departmental platform.",
+    noIndex: true
+  });
+
+  const navigate = useNavigate();
+  const [form, setForm] = useState({
+    setup_token: "",
+    full_name: "",
+    email: "",
+    password: "",
+    confirm_password: ""
+  });
+  const [status, setStatus] = useState("");
+  const [success, setSuccess] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatus("");
+    if (form.password !== form.confirm_password) {
+      setStatus("Passwords do not match.");
+      return;
+    }
+    setLoading(true);
+    try {
+      await apiRequest("/auth/setup-admin", {
+        method: "POST",
+        body: JSON.stringify({
+          setup_token: form.setup_token,
+          full_name: form.full_name,
+          email: form.email,
+          password: form.password
+        })
+      });
+      setSuccess(true);
+      setStatus("Super Admin created successfully. You can now sign in with the new credentials.");
+    } catch (err: any) {
+      setStatus(`Setup failed: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-navy px-4 py-12">
+      <div className="aurora-blob -left-24 top-10 h-72 w-72 bg-royal/40" aria-hidden="true" />
+      <div className="aurora-blob -right-20 bottom-0 h-80 w-80 bg-sky-400/25" aria-hidden="true" style={{ animationDelay: "-8s" }} />
+      <div className="pointer-events-none absolute inset-0 hero-grid opacity-[0.12]" aria-hidden="true" />
+      <motion.div
+        initial={{ opacity: 0, y: 22, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+        className="relative w-full max-w-lg rounded-2xl bg-white p-8 shadow-2xl"
+      >
+        <div className="flex items-center gap-3">
+          <VemuLogo className="h-12 w-auto" />
+          <div>
+            <div className="font-heading text-sm font-bold text-navy">VEMU INSTITUTE OF TECHNOLOGY</div>
+            <div className="text-xs text-mutedtext">Department of AI&amp;Machine Learning</div>
+          </div>
+        </div>
+
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4, delay: 0.12, ease: [0.22, 1, 0.36, 1] }}
+          className="mt-6 flex items-start gap-3 rounded-xl border border-line bg-bggray p-4"
+        >
+          <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-royal" />
+          <p className="text-xs leading-5 text-mutedtext">
+            This one-time setup creates the first Super Admin. It requires the private{" "}
+            <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px]">ADMIN_SETUP_TOKEN</code> configured on
+            the backend. Public administrator registration is disabled, and setup is rejected if a Super Admin already
+            exists.
+          </p>
+        </motion.div>
+
+        {success ? (
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+            className="mt-6 space-y-4"
+          >
+            <div className="rounded-lg bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{status}</div>
+            <button onClick={() => navigate("/login")} className="btn-primary w-full !py-3">
+              Go to Administrator Login
+            </button>
+          </motion.div>
+        ) : (
+          <form onSubmit={submit} className="mt-6 space-y-4">
+            <div>
+              <label className="block text-xs font-semibold text-navy">Setup Token</label>
+              <div className="relative mt-1">
+                <KeyRound className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-mutedtext" />
+                <input
+                  required
+                  type="password"
+                  value={form.setup_token}
+                  onChange={(e) => setForm({ ...form, setup_token: e.target.value })}
+                  placeholder="Private server-side setup token"
+                  className="w-full rounded-lg border border-line py-2.5 pl-10 pr-3 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-navy">Full Name</label>
+              <input
+                required
+                value={form.full_name}
+                onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                placeholder="Administrator name"
+                className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-navy">Institutional Email</label>
+              <input
+                required
+                type="email"
+                value={form.email}
+                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                placeholder="admin@vemu.org"
+                className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+              />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-navy">Password</label>
+                <input
+                  required
+                  type="password"
+                  minLength={10}
+                  value={form.password}
+                  onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  placeholder="At least 10 characters"
+                  className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-navy">Confirm Password</label>
+                <input
+                  required
+                  type="password"
+                  minLength={10}
+                  value={form.confirm_password}
+                  onChange={(e) => setForm({ ...form, confirm_password: e.target.value })}
+                  placeholder="Repeat password"
+                  className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+                />
+              </div>
+            </div>
+            <AnimatePresence>
+              {status && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+                >
+                  {status}
+                </motion.div>
+              )}
+            </AnimatePresence>
+            <button type="submit" disabled={loading} className="btn-primary w-full !py-3">
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />} {loading ? "Creating administrator..." : "Create First Super Admin"}
+            </button>
+          </form>
+        )}
+
+        <div className="mt-6 flex items-center justify-between text-xs text-mutedtext">
+          <Link to="/" className="text-royal hover:underline">← Back to Website</Link>
+          <Link to="/login" className="hover:underline">Administrator Login</Link>
+        </div>
+      </motion.div>
+    </div>
+  );
+};

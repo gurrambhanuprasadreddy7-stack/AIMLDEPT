@@ -1,0 +1,278 @@
+# VEMU Institute of Technology — Department of AI&ML Platform
+
+A full-stack departmental public website and academic management ecosystem for the
+**Department of Artificial Intelligence and Machine Learning (AI&ML)** at VEMU
+Institute of Technology.
+
+The repository contains a React/TypeScript frontend, a FastAPI backend, and a
+separate code-execution service. No Docker is required.
+
+## What is implemented
+
+### Public website
+- Home page with the bundled VEMU campus photograph, navy overlay, department
+  highlights, stats, notices, events, gallery preview, and calls to action.
+- About, Academics, Faculty directory and profiles, Laboratories and laboratory
+  detail pages, Research, Student Activities, Placements, Events, Gallery, and
+  Contact pages.
+- All institutional content that is not officially supplied is stored as a
+  clearly labelled placeholder that an administrator can replace.
+
+### Portals and RBAC
+Five roles are enforced by the backend and reflected in the frontend:
+`SUPER_ADMIN`, `HOD`, `FACULTY`, `STUDENT`, and `PLACEMENT_COORDINATOR`.
+
+- Student portal: profile, attendance, year materials, placement preparation,
+  MCQ exams, coding exams, results, timetable/fees, campus hub, and notifications.
+- Faculty portal: attendance marking, reports, year materials, content and
+  question-bank management.
+- HOD portal: attendance reports, corrections, content, year materials, and
+  departmental oversight.
+- Placement coordinator portal: placement preparation, content, and reports.
+- Admin portal: users/roles, website content, faculty, labs, events, announcements,
+  publications, projects, placements, enquiries, question banks, coding problems,
+  settings, audit logs, and Excel/PDF exports.
+
+Public admin registration is disabled. The first Super Admin is created once with
+a setup token.
+
+### Academic modules
+- Attendance with Present/Absent/On Duty marking, duplicate protection, edit
+  windows, HOD corrections, threshold warnings, and Excel/PDF exports.
+- MCQ examinations with categories, timed attempts, auto-save, question palette,
+  backend-only grading, and result review.
+- Coding examinations in C, Python 3, and Java with sample runs, hidden tests,
+  partial marking, and a locally bundled Monaco editor.
+- Placement preparation, aptitude/technical question banks, reports, and
+  administrative content management.
+
+## Stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | React 18, TypeScript, Vite, Tailwind CSS |
+| Backend | Python, FastAPI, JWT, parameterized SQLite access |
+| Code execution | Separate FastAPI executor process; POSIX rlimits on Linux, Windows Job Objects for local development |
+| Exports | openpyxl (Excel), ReportLab (PDF) |
+| Fonts | Self-hosted Inter and Poppins WOFF2 files |
+| Editor | Monaco bundled locally and lazy-loaded with the exam pages |
+
+## Local development (Windows, Linux, or macOS — no Docker)
+
+### Quick start (recommended)
+
+Install **Python 3.10+** and **Node.js 18+**, then run this from the project root
+(the folder that contains `run.py`, `backend`, and `frontend`):
+
+```bash
+# Linux/macOS
+python3 run.py
+
+# Windows PowerShell / Command Prompt
+py run.py
+```
+
+The launcher creates `backend/.venv` and installs dependencies when needed,
+creates `backend/.env` with fresh secrets on first use, starts the executor, API,
+and frontend, and prints:
+
+- the local URL: `http://127.0.0.1:5173`
+- the LAN URL for phones and other laptops: `http://<computer-ip>:5173`
+
+Use `py run.py --check` (Windows) or `python3 run.py --check` (Linux/macOS) to
+validate the environment without starting services. On Windows you can also double-click `START_LOCAL.bat`; on Linux/macOS
+run `bash START_LOCAL.sh` (or make it executable with `chmod +x` first).
+
+Starting `run.py` again while the platform is already up prints the existing
+URLs and exits cleanly instead of failing with a port conflict. If a previous
+run left only some services behind, a new start reports which process holds the
+port. Stop the services with:
+
+```bash
+py run.py --stop        # Windows
+python3 run.py --stop   # Linux/macOS
+```
+
+To stop and immediately start a fresh copy, use `--restart` instead.
+`--free-ports` remains an alias for `--stop`. Stopping only affects listeners
+that look like development servers (`uvicorn`, `vite`, `npm`, `node`, or
+`python`); other services are reported and left untouched.
+
+> **Frontend dependencies live in `frontend/`.** Run `npm install` there, not in
+> `backend/` (the backend is Python and has no `package.json`). Frontend-only npm
+> commands such as `npm run build` also run in `frontend/`. From the project
+> root, `npm run dev` starts the full platform through `run.py`, while
+> `npm run build` and `npm run preview` forward to `frontend/`. Running
+> `npm run dev` inside `frontend/` while the platform is up prints the existing
+> URLs instead of a Vite "Port 5173 is already in use" error; use
+> `npm run dev:force -- --port 5174` to start a second frontend on another port
+> (the development CORS defaults already allow ports 5173 and 5174).
+
+### Manual start
+
+### 1. Backend
+
+Windows PowerShell:
+```powershell
+cd backend
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+# Edit .env and replace every CHANGE_ME value
+python app\database\init_db.py
+```
+
+Linux/macOS:
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Edit .env and replace every CHANGE_ME value
+python app/database/init_db.py
+```
+
+Start the services in two terminals:
+
+```powershell
+# Terminal 1 — isolated code execution service
+python -m uvicorn executor.executor_service:app --host 127.0.0.1 --port 8100
+```
+
+```powershell
+# Terminal 2 — main API
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+The API is available at `http://127.0.0.1:8000`; interactive API docs are at
+`/api/docs` outside production.
+
+### 2. Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Normal development uses same-origin `/api/v1`
+requests through the Vite proxy, so `frontend/.env` does not need an API URL.
+The proxy also serves `/uploads`, and Vite listens on all interfaces so the same
+frontend works on another laptop or phone.
+
+### 3. Mobile and other laptops
+
+1. Connect the phone/laptop to the same Wi-Fi or LAN.
+2. Start the app with `py run.py` on Windows or `python3 run.py` on
+   Linux/macOS (or `npm run dev` in `frontend`).
+3. Open the **Network** URL printed by Vite or `run.py`, for example
+   `http://192.168.1.25:5173`.
+4. If the page does not load, allow **Node.js** through the computer firewall
+   for the active network profile (**Private**, or **Public** if Windows marks
+   the Wi-Fi that way). On Windows the first launch usually shows this prompt;
+   on Linux/macOS allow the Vite port in the firewall.
+
+Only port `5173` needs to be reachable from the phone. Vite forwards API and
+upload requests to the backend on `127.0.0.1:8000`, which keeps the API and code
+executor off the network. To use a separate API host instead, set
+`VITE_API_BASE_URL` before building and add the frontend origin to
+`CORS_ORIGINS` in `backend/.env`.
+
+### 4. First Super Admin (clean database)
+
+Initialization deliberately creates **no user accounts and no sample academic
+records**. The first account is created once through the secure setup flow:
+
+1. Start the app with `py run.py` on Windows or `python3 run.py` on Linux/macOS.
+   On first use it creates `backend/.env` with a random `ADMIN_SETUP_TOKEN` and
+   prints the token once. If you already have `backend/.env`, use the value
+   already stored there.
+2. Open `/admin/setup` and submit the token, name, email, and a strong password.
+3. Rotate or remove the setup token after the account exists. The endpoint returns
+   `409` once a Super Admin has been created.
+
+After signing in, create HOD, faculty, placement, and student accounts from the
+admin portal and add real department content. There are no pre-seeded demo logins,
+students, attendance records, MCQs, or coding problems. The automated test suite
+builds its own isolated fixtures and never touches the development database.
+
+The equivalent API call is documented in
+[`docs/DEPLOYMENT_GODADDY.md`](docs/DEPLOYMENT_GODADDY.md).
+
+## Code execution requirements
+
+The executor deliberately refuses to run a language when its toolchain is absent:
+
+| Language | Required command | Notes |
+| --- | --- | --- |
+| Python 3 | `python` / `python3` | Uses the base interpreter and standard library |
+| C | `gcc` (or `cc`) | GCC must be installed and on `PATH` |
+| Java | `javac` and `java` | A JDK is required, not just a JRE |
+
+Verification on the current Windows development host:
+- Python and Java execution pass.
+- C returns a clear `INTERNAL_EVALUATION_ERROR` because GCC is not installed.
+- Install GCC (for example MSYS2/MinGW-w64 or the Visual Studio C toolchain with
+  a `gcc` shim) to verify C locally.
+
+Security caveat: the Windows Job Object implementation is a local-development
+fallback. The POSIX rlimit path is the intended production control, but no sandbox
+should be described as production-audited until it has been tested on the actual
+deployment host. Never expose the executor port publicly.
+
+## Verification
+
+```bash
+# Backend tests
+cd backend
+.venv\Scripts\python.exe -m pytest tests -q   # Windows
+# .venv/bin/python -m pytest tests -q          # Linux/macOS
+
+# Frontend production build
+cd frontend
+npm run build
+```
+
+At the last verification on this machine: **17 backend tests passed** and the
+frontend production build succeeded without errors or warnings. The suite
+includes a clean-install test that asserts the default database contains zero
+users, faculty, students, questions, coding problems, and contact enquiries.
+Monaco is bundled locally and isolated in a lazy-loaded exam chunk, so the built
+site is self-contained and makes no external CDN requests.
+
+## Self-hosted assets and privacy
+
+- Fonts are stored under `frontend/src/assets/fonts` and declared with local
+  `@font-face` rules in `frontend/src/styles/fonts.css`. The application makes no
+  request to Google Fonts or any other font CDN.
+- Monaco Editor is installed from npm, bundled by Vite, and configured in
+  `frontend/src/coding/monacoSetup.ts`. It does not load JavaScript or CSS from a
+  CDN at runtime.
+- The VEMU logo is bundled at `frontend/src/assets/vemu-logo.png`; the campus hero
+  fallback is `frontend/src/assets/vemu-campus.jpeg`.
+- Administrators can override the hero image with an official campus photo URL.
+
+## Database status
+
+The current data-access layer uses **SQLite** (`backend/app/database/db.py`) with
+parameterized queries. `DATABASE_URL` exists in configuration but is reserved for
+the planned PostgreSQL migration and is **not consumed yet**. For production,
+persist the SQLite file on durable storage and back it up, or complete the
+PostgreSQL migration before claiming PostgreSQL support. See the deployment guide
+for details.
+
+## Documentation
+
+- [Production deployment and GoDaddy DNS](docs/DEPLOYMENT_GODADDY.md)
+- `backend/.env.example` — backend configuration template
+- `frontend/.env.example` — frontend API base URL template
+
+## Honest content policy
+
+No official faculty names, placement figures, accreditation claims, or campus
+photos are fabricated. Baseline initialization creates no demo accounts, students,
+questions, or coding problems. Institutional placeholders are marked with
+`is_placeholder` and the admin UI labels them for replacement. Replace placeholder
+content with verified department information before publishing.
