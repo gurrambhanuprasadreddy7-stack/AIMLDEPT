@@ -7,6 +7,8 @@ Institute of Technology.
 The repository contains a React/TypeScript frontend, a FastAPI backend, and a
 separate code-execution service. No Docker is required.
 
+![VEMU AI&ML Platform overview](docs/vemu-aiml-platform-overview.jpeg)
+
 ## What is implemented
 
 ### Public website
