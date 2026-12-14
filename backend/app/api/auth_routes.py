@@ -6,6 +6,7 @@ or a username in any of the ``email``, ``username``, or ``identifier`` fields.
 """
 from __future__ import annotations
 
+import hmac
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -72,7 +73,10 @@ class ChangePasswordRequest(BaseModel):
 @router.post("/setup-admin", status_code=status.HTTP_201_CREATED)
 def setup_first_admin(payload: InitialAdminSetupRequest, request: Request):
     """Secure one-time Super Admin bootstrap. Public admin registration is disabled."""
-    if payload.setup_token != settings.ADMIN_SETUP_TOKEN:
+    if not hmac.compare_digest(
+        payload.setup_token.encode("utf-8"),
+        settings.ADMIN_SETUP_TOKEN.encode("utf-8"),
+    ):
         raise HTTPException(status_code=403, detail="Invalid setup token.")
     with db_session() as conn:
         existing_admin = conn.execute(

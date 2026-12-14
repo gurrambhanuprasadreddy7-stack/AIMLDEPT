@@ -375,7 +375,18 @@ def test_combined_exam_and_admin_cms_crud():
 
 
 def test_gallery_photos_and_videos_crud():
+    from app.core.config import settings
+
     admin_hdrs = _login("superadmin@vemu.test", "TestAdmin!2026")
+
+    # Only /uploads/images is public. Portal-only documents stored under
+    # /uploads/documents must not be reachable by direct URL.
+    image_path = settings.UPLOAD_DIR / "images" / "sample.jpg"
+    image_path.write_bytes(b"fake-image-bytes")
+    private_path = settings.UPLOAD_DIR / "documents" / "portal-only.pdf"
+    private_path.write_bytes(b"%PDF-1.4 private")
+    assert client.get("/uploads/images/sample.jpg").status_code == 200
+    assert client.get("/uploads/documents/portal-only.pdf").status_code == 404
 
     img = client.post(
         "/api/v1/admin/gallery",
@@ -394,6 +405,13 @@ def test_gallery_photos_and_videos_crud():
     videos = client.get("/api/v1/public/gallery?media_type=VIDEO").json()["items"]
     assert len(photos) >= 1 and all(x["media_type"] == "IMAGE" for x in photos)
     assert len(videos) >= 1 and all(x["media_type"] == "VIDEO" for x in videos)
+
+    # Deleting the item also removes the uploaded file from disk.
+    deleted = client.delete(
+        f"/api/v1/admin/gallery/{img.json()['id']}", headers=admin_hdrs
+    )
+    assert deleted.status_code == 200
+    assert not image_path.exists()
 
 
 
@@ -1191,6 +1209,55 @@ def test_bulk_student_login_generation_end_to_end():
     assert limited.headers.get("Retry-After")
 
 
+def test_production_configuration_guard_and_forwarded_ip():
+    """Production must fail closed on placeholder secrets and spoofable IPs."""
+    from starlette.requests import Request
+
+    from app.core.config import production_config_errors, settings
+    from app.core.security import get_client_ip
+
+    errors = production_config_errors(
+        "CHANGE_ME_USE_64_BYTE_RANDOM_SECRET_IN_PRODUCTION",
+        "VEMU-INITIAL-SETUP-TOKEN-CHANGE-ME",
+        "CHANGE_ME_EXECUTOR_INTERNAL_SECRET",
+        ["*"],
+    )
+    assert len(errors) == 4
+
+    # Values shipped in .env.example (including variant placeholders) must also
+    # be rejected, otherwise copying the template would silently pass.
+    template_errors = production_config_errors(
+        "CHANGE_ME_USE_64_BYTE_RANDOM_SECRET_IN_PRODUCTION",
+        "CHANGE_ME_ONE_TIME_SETUP_TOKEN",
+        "CHANGE_ME_LONG_RANDOM_INTERNAL_SECRET",
+        ["https://aiml.example.org"],
+    )
+    assert len(template_errors) == 3
+
+    assert production_config_errors(
+        "j" * 64,
+        "a" * 32,
+        "e" * 64,
+        ["https://aiml.example.org"],
+    ) == []
+
+    previous = settings.TRUST_PROXY_HEADERS
+    settings.TRUST_PROXY_HEADERS = True
+    try:
+        request = Request(
+            {
+                "type": "http",
+                "headers": [(b"x-forwarded-for", b"1.2.3.4, 203.0.113.7")],
+                "client": ("127.0.0.1", 12345),
+            }
+        )
+        # The proxy appends the address it saw; a client-supplied first entry
+        # must not be trusted.
+        assert get_client_ip(request) == "203.0.113.7"
+    finally:
+        settings.TRUST_PROXY_HEADERS = previous
+
+
 if __name__ == "__main__":
     tests = [
         test_public_website_routes_and_contact,
@@ -1210,6 +1277,7 @@ if __name__ == "__main__":
         test_admin_content_crud_rbac_and_guards,
         test_bulk_student_login_generation_end_to_end,
         test_clean_install_contains_no_demo_records,
+        test_production_configuration_guard_and_forwarded_ip,
     ]
     for fn in tests:
         fn()

@@ -25,17 +25,27 @@ For production, run this service on Linux with the rlimits below enabled.
 """
 from __future__ import annotations
 
+import hmac
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
+
+# Match the API process: load backend/.env, but let real environment variables
+# (systemd EnvironmentFile, Render, a shell export) take priority. Without this
+# the executor started by run.py used the placeholder secret while the API used
+# the secret from .env, so every HTTP execution was rejected with 403 and
+# silently fell back to spawning a worker process.
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 IS_WINDOWS = os.name == "nt"
 
@@ -43,10 +53,26 @@ if not IS_WINDOWS:  # pragma: no cover - exercised on POSIX deployment hosts
     import resource
     import signal
 
+DEFAULT_EXECUTOR_SECRET = "CHANGE_ME_EXECUTOR_INTERNAL_SECRET"
 EXECUTOR_SHARED_SECRET = os.getenv(
     "EXECUTOR_SHARED_SECRET",
-    "CHANGE_ME_EXECUTOR_INTERNAL_SECRET",
+    DEFAULT_EXECUTOR_SECRET,
 )
+IS_PRODUCTION = os.getenv("ENVIRONMENT", "development").strip().lower() == "production"
+
+if IS_PRODUCTION and (
+    "CHANGE_ME" in EXECUTOR_SHARED_SECRET.upper()
+    or len(EXECUTOR_SHARED_SECRET) < 32
+):
+    raise RuntimeError(
+        "Refusing to start the executor in production with the default "
+        "EXECUTOR_SHARED_SECRET. Set a unique random secret of at least 32 characters."
+    )
+
+# Limit simultaneous compiler/runtime processes so a burst of submissions
+# cannot exhaust the host. Each execution already has its own memory/time limits.
+EXECUTOR_MAX_CONCURRENCY = max(1, int(os.getenv("EXECUTOR_MAX_CONCURRENCY", "2")))
+_EXECUTION_SLOTS = threading.BoundedSemaphore(EXECUTOR_MAX_CONCURRENCY)
 
 app = FastAPI(title="VEMU AI&ML Isolated Code Execution Service", version="1.0.0")
 
@@ -62,7 +88,7 @@ class TestCasePayload(BaseModel):
 class ExecutionRequest(BaseModel):
     language: str = Field(...)
     source_code: str = Field(..., min_length=1, max_length=65536)
-    test_cases: list[TestCasePayload]
+    test_cases: list[TestCasePayload] = Field(..., max_length=100)
     time_limit_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
     memory_limit_mb: int = Field(default=256, ge=64, le=512)
     partial_marking: bool = True
@@ -722,6 +748,17 @@ def execute_endpoint(
     payload: ExecutionRequest,
     x_executor_secret: str = Header(default=""),
 ):
-    if x_executor_secret != EXECUTOR_SHARED_SECRET:
+    if not hmac.compare_digest(
+        x_executor_secret.encode("utf-8"),
+        EXECUTOR_SHARED_SECRET.encode("utf-8"),
+    ):
         raise HTTPException(status_code=403, detail="Unauthorized executor client.")
-    return execute_submission_isolated(payload)
+    if not _EXECUTION_SLOTS.acquire(timeout=30):
+        raise HTTPException(
+            status_code=429,
+            detail="The execution service is busy. Please try again shortly.",
+        )
+    try:
+        return execute_submission_isolated(payload)
+    finally:
+        _EXECUTION_SLOTS.release()

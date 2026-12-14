@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core.auth import require_roles
+from app.core.uploads import read_upload_limited
 from app.database.db import db_session, log_audit, rows_to_dicts
 
 router = APIRouter(prefix="/college", tags=["College Workflows"])
@@ -112,8 +113,18 @@ async def upload_semester_results_csv(
     user: dict = Depends(require_roles("SUPER_ADMIN", "HOD")),
 ):
     """Upload semester results CSV (roll_number,semester_number,subject_code,subject_name,internal_marks,external_marks,grade,credits,sgpa)."""
-    raw = (await file.read()).decode("utf-8-sig")
+    raw = (await read_upload_limited(file, label="Semester results file")).decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(raw))
+    required = {"roll_number", "semester_number", "subject_code"}
+    headers = {(name or "").strip() for name in (reader.fieldnames or [])}
+    if not required.issubset(headers):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Semester results CSV must include the columns roll_number, "
+                "semester_number, and subject_code."
+            ),
+        )
     saved = 0
     with db_session() as conn:
         for r in reader:
@@ -121,8 +132,20 @@ async def upload_semester_results_csv(
             stu = conn.execute("SELECT id FROM students WHERE roll_number = ?", (roll,)).fetchone()
             if not stu:
                 continue
-            internal = float(r.get("internal_marks") or 0)
-            external = float(r.get("external_marks") or 0)
+            try:
+                internal = float(r.get("internal_marks") or 0)
+                external = float(r.get("external_marks") or 0)
+                semester_number = int(r.get("semester_number") or 1)
+                credits = float(r.get("credits") or 3)
+                sgpa = float(r.get("sgpa") or 0)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Invalid number in semester results CSV near line "
+                        f"{reader.line_num}."
+                    ),
+                ) from exc
             total = internal + external
             conn.execute(
                 """
@@ -135,7 +158,7 @@ async def upload_semester_results_csv(
                   grade = excluded.grade,
                   sgpa = excluded.sgpa
                 """,
-                (stu["id"], int(r.get("semester_number") or 1), r.get("subject_code", ""), r.get("subject_name", ""), internal, external, total, r.get("grade", ""), float(r.get("credits") or 3), float(r.get("sgpa") or 0)),
+                (stu["id"], semester_number, r.get("subject_code", ""), r.get("subject_name", ""), internal, external, total, r.get("grade", ""), credits, sgpa),
             )
             saved += 1
         log_audit(conn, user["id"], user["role"], "UPLOAD_SEMESTER_RESULTS", "semester_results", str(saved))

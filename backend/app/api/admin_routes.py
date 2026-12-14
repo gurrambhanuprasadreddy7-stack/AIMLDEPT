@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import require_roles
 from app.core.config import settings
+from app.core.uploads import read_upload_limited
 from app.core.security import (
     generate_temporary_password,
     get_client_ip,
@@ -221,9 +222,7 @@ async def upload_academic_document(
 ):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are permitted for academic documents.")
-    content = await file.read()
-    if len(content) > settings.MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.MAX_UPLOAD_MB} MB limit.")
+    content = await read_upload_limited(file, label="Academic document")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename).name)
     stored_name = f"{secrets.token_hex(6)}_{safe_name}"
     dest = settings.UPLOAD_DIR / "documents" / stored_name
@@ -423,9 +422,7 @@ async def upload_gallery_media(
         raise HTTPException(status_code=400, detail="Unsupported image format. Use JPG, PNG, or WEBP.")
     if mtype == "VIDEO" and ext not in allowed_vid:
         raise HTTPException(status_code=400, detail="Unsupported video format. Use MP4, WEBM, or MOV.")
-    content = await file.read()
-    if len(content) > settings.MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.MAX_UPLOAD_MB} MB limit.")
+    content = await read_upload_limited(file, label=f"{mtype.title()} upload")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename or "media").name)
     stored_name = f"{secrets.token_hex(6)}_{safe_name}"
     dest = settings.UPLOAD_DIR / "images" / stored_name
@@ -448,10 +445,25 @@ async def upload_gallery_media(
 @router.delete("/gallery/{item_id}")
 def delete_gallery_item(item_id: int, user: dict = Depends(require_roles("SUPER_ADMIN", "HOD", "FACULTY"))):
     with db_session() as conn:
-        cur = conn.execute("DELETE FROM gallery_items WHERE id = ?", (item_id,))
-        if cur.rowcount == 0:
+        item = row_to_dict(
+            conn.execute(
+                "SELECT media_url FROM gallery_items WHERE id = ?", (item_id,)
+            ).fetchone()
+        )
+        if not item:
             raise HTTPException(status_code=404, detail="Gallery item not found.")
+        conn.execute("DELETE FROM gallery_items WHERE id = ?", (item_id,))
         log_audit(conn, user["id"], user["role"], "DELETE_GALLERY_ITEM", "gallery", str(item_id))
+
+    # Remove the backing file for locally uploaded media. External URLs are
+    # left untouched, and a missing/read-only file must not undo the DB delete.
+    media_url = str(item.get("media_url") or "")
+    if media_url.startswith("/uploads/images/"):
+        candidate = settings.UPLOAD_DIR / "images" / Path(media_url).name
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
     return {"deleted": True}
 
 
@@ -567,7 +579,7 @@ async def _handle_bulk_login_import(
 ) -> dict[str, Any]:
     """Shared implementation for the new import route and its legacy alias."""
     filename = file.filename or "students.csv"
-    raw = await file.read()
+    raw = await read_upload_limited(file, label="Import file")
     client_ip = get_client_ip(request)
 
     try:

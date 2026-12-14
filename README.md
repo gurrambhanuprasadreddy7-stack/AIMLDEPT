@@ -219,6 +219,21 @@ site is free. See [Deploy on Render](docs/DEPLOY_RENDER.md) for the first-admin
 setup, environment variables, custom domains, backups, code-execution limits,
 and troubleshooting.
 
+## Production safeguards
+
+- With `ENVIRONMENT=production`, the API refuses to start if `JWT_SECRET_KEY`,
+  `ADMIN_SETUP_TOKEN`, or `EXECUTOR_SHARED_SECRET` is still a placeholder or is
+  too short. API docs and the OpenAPI schema are disabled.
+- Rate limits apply to `/api/` traffic only; health checks and uploaded media do
+  not consume a client's per-minute budget.
+- Every upload path enforces `MAX_UPLOAD_MB` while streaming the body, so a
+  large request cannot exhaust API memory.
+- The backend sends HSTS, `nosniff`, frame-denial, referrer, and permissions
+  headers. Authenticated API responses are marked `no-store`.
+- The executor reads the same `backend/.env` as the API, uses a constant-time
+  secret comparison, and caps simultaneous executions with
+  `EXECUTOR_MAX_CONCURRENCY`.
+
 ## Code execution requirements
 
 The executor deliberately refuses to run a language when its toolchain is absent:
@@ -253,7 +268,7 @@ cd frontend
 npm run build
 ```
 
-At the last verification on this machine: **17 backend tests passed** and the
+At the last verification on this machine: **18 backend tests passed** and the
 frontend production build succeeded without errors or warnings. The suite
 includes a clean-install test that asserts the default database contains zero
 users, faculty, students, questions, coding problems, and contact enquiries.

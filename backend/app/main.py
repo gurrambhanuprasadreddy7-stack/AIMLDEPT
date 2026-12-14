@@ -1,8 +1,12 @@
 """VEMU Institute of Technology — Department of AI&ML FastAPI Backend."""
 from __future__ import annotations
 
-from fastapi import FastAPI
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.admin_routes import router as admin_router
@@ -19,11 +23,25 @@ from app.examinations.routes import router as exam_router
 from app.middleware.security_middleware import SecurityHeadersAndRateLimitMiddleware
 from app.placements.routes import router as placement_router
 
+logger = logging.getLogger("vemu.api")
+
+IS_PRODUCTION = settings.ENVIRONMENT == "production"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Clean bootstrap only: never seed demo accounts or sample exam content at runtime.
+    initialize_database()
+    yield
+
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version="1.0.0",
-    docs_url="/api/docs" if settings.ENVIRONMENT != "production" else None,
+    docs_url=None if IS_PRODUCTION else "/api/docs",
     redoc_url=None,
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+    lifespan=lifespan,
 )
 
 app.add_middleware(SecurityHeadersAndRateLimitMiddleware)
@@ -35,16 +53,28 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-app.mount("/uploads", StaticFiles(directory=str(settings.UPLOAD_DIR)), name="uploads")
+# Only public media (gallery images/videos) is served statically. Uploaded
+# documents — including portal-only year materials — are streamed through the
+# authenticated/authorized download endpoints, so guessing a filename cannot
+# bypass their publish/portal-only checks.
+app.mount(
+    "/uploads/images",
+    StaticFiles(directory=str(settings.UPLOAD_DIR / "images")),
+    name="uploads-images",
+)
 
 for r in (auth_router, public_router, student_router, academics_ext_router, college_router, attendance_router, exam_router, coding_router, placement_router, admin_router):
     app.include_router(r, prefix=settings.API_V1_PREFIX)
 
 
-@app.on_event("startup")
-def on_startup():
-    # Clean bootstrap only: never seed demo accounts or sample exam content at runtime.
-    initialize_database()
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Log unexpected failures and avoid leaking stack traces to clients."""
+    logger.exception("Unhandled error for %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error. Please try again later."},
+    )
 
 
 @app.get("/health")

@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Generator, Iterable, Optional
 
 from app.core.config import settings
@@ -15,10 +16,23 @@ def utc_now() -> str:
 
 
 def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path or settings.SQLITE_PATH, check_same_thread=False)
+    path = db_path or settings.SQLITE_PATH
+    # A configured production path (for example /var/data/vemu.db) may not
+    # exist yet on a fresh host. Creating the parent keeps startup deterministic.
+    if path and path != ":memory:" and not path.startswith("file:"):
+        Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        path,
+        check_same_thread=False,
+        timeout=30.0,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
     conn.execute("PRAGMA journal_mode = WAL;")
+    # WAL with NORMAL is durable across application crashes and much faster
+    # than FULL while remaining safe for this single-writer deployment.
+    conn.execute("PRAGMA synchronous = NORMAL;")
     return conn
 
 

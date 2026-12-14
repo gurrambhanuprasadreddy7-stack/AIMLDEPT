@@ -73,11 +73,17 @@ ENVIRONMENT=production
 JWT_SECRET_KEY=<64-byte random value>
 ADMIN_SETUP_TOKEN=<one-time random value>
 CORS_ORIGINS=https://aiml.vemu.org,https://students.vemu.org
+TRUST_PROXY_HEADERS=true
 EXECUTOR_SERVICE_URL=http://127.0.0.1:8100
 EXECUTOR_SHARED_SECRET=<long random value>
+EXECUTOR_MAX_CONCURRENCY=2
 SQLITE_PATH=/opt/vemu-aiml/backend/vemu_aiml.db
 UPLOAD_DIR=/opt/vemu-aiml/backend/uploads
 ```
+
+With `ENVIRONMENT=production`, the backend refuses to start if any of the three
+secrets is still a `CHANGE_ME` placeholder or is too short. This is intentional:
+a failed start is safer than a deployment that accepts forged tokens.
 
 Generate secrets with:
 
@@ -118,7 +124,7 @@ User=vemu
 Group=vemu
 WorkingDirectory=/opt/vemu-aiml/backend
 EnvironmentFile=/opt/vemu-aiml/backend/.env
-ExecStart=/opt/vemu-aiml/backend/.venv/bin/uvicorn executor.executor_service:app --host 127.0.0.1 --port 8100 --workers 2
+ExecStart=/opt/vemu-aiml/backend/.venv/bin/uvicorn executor.executor_service:app --host 127.0.0.1 --port 8100 --workers 1
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
@@ -180,10 +186,15 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        # Overwrite, do not append: the API trusts the last X-Forwarded-For
+        # entry, so a client-supplied header must be discarded here.
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
+        # Coding submissions can run several test cases; keep this longer than
+        # the executor client's 300-second maximum.
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
     }
 }
 ```
@@ -200,7 +211,10 @@ sudo certbot --nginx -d api-aiml.vemu.org
 Set these production values:
 
 - Backend `.env`: `CORS_ORIGINS=https://aiml.vemu.org,https://students.vemu.org`
+- Backend `.env`: `TRUST_PROXY_HEADERS=true` (Nginx overwrites `X-Forwarded-For`)
 - Frontend build: `VITE_API_BASE_URL=https://api-aiml.vemu.org`
+- Keep `client_max_body_size` above `MAX_UPLOAD_MB`; the API enforces the exact
+  per-file limit.
 
 ## 5. Build and publish the frontend
 
@@ -335,7 +349,9 @@ contention.
 
 - [ ] `ENVIRONMENT=production` and API docs disabled.
 - [ ] Unique `JWT_SECRET_KEY`, `ADMIN_SETUP_TOKEN`, and
-      `EXECUTOR_SHARED_SECRET`; `.env` mode `600`.
+      `EXECUTOR_SHARED_SECRET`; `.env` mode `600`. Startup fails fast if a
+      placeholder secret is left in place.
+- [ ] `TRUST_PROXY_HEADERS=true` and Nginx overwrites `X-Forwarded-For`.
 - [ ] Exactly one Super Admin created; setup token rotated afterwards.
 - [ ] No demo accounts present in production.
 - [ ] CORS contains only the real frontend origins.

@@ -48,28 +48,86 @@ export function clearTokens() {
   localStorage.removeItem("vemu_refresh_token");
 }
 
+// Share one refresh request across every 401 that arrives at the same time.
+// Without this, a page that loads several protected resources at once fires a
+// refresh request per failure.
+let refreshPromise: Promise<boolean> | null = null;
+
 async function tryRefresh(): Promise<boolean> {
-  const refresh = localStorage.getItem("vemu_refresh_token");
-  if (!refresh) return false;
-  const res = await fetch(`${API_BASE}/auth/refresh`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: refresh })
-  });
-  if (!res.ok) {
-    clearTokens();
-    return false;
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      const refresh = localStorage.getItem("vemu_refresh_token");
+      if (!refresh) return false;
+      try {
+        const res = await fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: refresh })
+        });
+        if (!res.ok) {
+          // Keep the tokens on a transient 5xx/network problem so the user can
+          // retry; only discard credentials the API has explicitly rejected.
+          if ([400, 401, 403].includes(res.status)) clearTokens();
+          return false;
+        }
+        const data = await res.json();
+        if (!data?.access_token) {
+          clearTokens();
+          return false;
+        }
+        setTokens(data.access_token, data.refresh_token);
+        return true;
+      } catch {
+        return false;
+      }
+    })().finally(() => {
+      refreshPromise = null;
+    });
   }
-  const data = await res.json();
-  setTokens(data.access_token);
-  return true;
+  return refreshPromise;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+function formatApiError(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && "msg" in item) {
+          return String((item as { msg?: unknown }).msg ?? "");
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join(" ");
+  }
+  if (detail && typeof detail === "object") {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
 }
 
 export async function apiRequest<T = any>(path: string, options: RequestInit = {}, retry = true): Promise<T> {
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>)
   };
-  if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
+  // Only set a content type when a JSON body is actually present. Sending it
+  // on GET requests turns a simple cross-origin request into a preflight.
+  if (options.body != null && !(options.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
   const token = getAccessToken();
@@ -77,15 +135,36 @@ export async function apiRequest<T = any>(path: string, options: RequestInit = {
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch {
+    throw new ApiError(
+      "Unable to reach the server. Check your connection and try again.",
+      0
+    );
+  }
   if (res.status === 401 && retry && (await tryRefresh())) {
     return apiRequest<T>(path, options, false);
   }
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
-    throw new Error(err.detail || "Request failed");
+    const body = await res.json().catch(() => null);
+    const detail = body && typeof body === "object" && "detail" in body
+      ? (body as { detail?: unknown }).detail
+      : null;
+    throw new ApiError(
+      formatApiError(detail, `Request failed (HTTP ${res.status}).`),
+      res.status
+    );
   }
-  return res.json();
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as unknown as T;
+  }
 }
 
 /**

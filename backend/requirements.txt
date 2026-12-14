@@ -4,6 +4,8 @@ pydantic>=2.7.0
 python-multipart>=0.0.9
 python-dotenv>=1.0.1
 httpx>=0.27.0
+# Starlette's TestClient uses httpx2 when available and deprecates httpx.
+httpx2>=2.0.0
 openpyxl>=3.1.2
 reportlab>=4.1.0
 sqlalchemy>=2.0.30

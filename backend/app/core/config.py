@@ -12,6 +12,63 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 # inject variables themselves. Real environment variables always take priority.
 load_dotenv(BASE_DIR / ".env", override=False)
 
+DEFAULT_JWT_SECRET = "CHANGE_ME_USE_64_BYTE_RANDOM_SECRET_IN_PRODUCTION"
+DEFAULT_ADMIN_SETUP_TOKEN = "VEMU-INITIAL-SETUP-TOKEN-CHANGE-ME"
+DEFAULT_EXECUTOR_SECRET = "CHANGE_ME_EXECUTOR_INTERNAL_SECRET"
+
+
+def _is_placeholder_secret(secret: str) -> bool:
+    """True for the published template values, including minor variants."""
+    return "CHANGE_ME" in secret.upper() or secret in {
+        DEFAULT_JWT_SECRET,
+        DEFAULT_ADMIN_SETUP_TOKEN,
+        DEFAULT_EXECUTOR_SECRET,
+    }
+
+
+def production_config_errors(
+    jwt_secret: str,
+    admin_setup_token: str,
+    executor_secret: str,
+    cors_origins: list[str],
+) -> list[str]:
+    """Return configuration problems that must block a production start.
+
+    Development and test runs intentionally allow the documented placeholder
+    values. Production must never start with a secret that is published in this
+    repository, because anyone could forge tokens or call the executor.
+    """
+    errors: list[str] = []
+    if (
+        not jwt_secret
+        or _is_placeholder_secret(jwt_secret)
+        or len(jwt_secret) < 32
+    ):
+        errors.append(
+            "JWT_SECRET_KEY must be a unique random secret of at least 32 characters."
+        )
+    if (
+        not admin_setup_token
+        or _is_placeholder_secret(admin_setup_token)
+        or len(admin_setup_token) < 16
+    ):
+        errors.append(
+            "ADMIN_SETUP_TOKEN must be a unique random secret of at least 16 characters."
+        )
+    if (
+        not executor_secret
+        or _is_placeholder_secret(executor_secret)
+        or len(executor_secret) < 32
+    ):
+        errors.append(
+            "EXECUTOR_SHARED_SECRET must be a unique random secret of at least 32 characters."
+        )
+    if not cors_origins or "*" in cors_origins:
+        errors.append(
+            "CORS_ORIGINS must list explicit front-end origins; '*' is not allowed."
+        )
+    return errors
+
 
 class Settings:
     PROJECT_NAME: str = os.getenv(
@@ -19,7 +76,7 @@ class Settings:
         "VEMU Institute of Technology — Department of AI&ML Platform",
     )
     API_V1_PREFIX: str = "/api/v1"
-    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development")
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
 
     # Database: SQLite for local dev, PostgreSQL URL for production
     DATABASE_URL: str = os.getenv(
@@ -34,7 +91,7 @@ class Settings:
     # JWT & Security
     JWT_SECRET_KEY: str = os.getenv(
         "JWT_SECRET_KEY",
-        "CHANGE_ME_USE_64_BYTE_RANDOM_SECRET_IN_PRODUCTION",
+        DEFAULT_JWT_SECRET,
     )
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
@@ -60,13 +117,13 @@ class Settings:
 
     # File uploads
     UPLOAD_DIR: Path = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "uploads")))
-    MAX_UPLOAD_MB: int = int(os.getenv("MAX_UPLOAD_MB", "15"))
+    MAX_UPLOAD_MB: int = max(1, int(os.getenv("MAX_UPLOAD_MB", "15")))
 
     # Isolated Code Execution Service (separate OS process, no Docker)
     EXECUTOR_SERVICE_URL: str = os.getenv("EXECUTOR_SERVICE_URL", "http://127.0.0.1:8100")
     EXECUTOR_SHARED_SECRET: str = os.getenv(
         "EXECUTOR_SHARED_SECRET",
-        "CHANGE_ME_EXECUTOR_INTERNAL_SECRET",
+        DEFAULT_EXECUTOR_SECRET,
     )
     EXECUTOR_TIMEOUT_SECONDS: int = int(os.getenv("EXECUTOR_TIMEOUT_SECONDS", "5"))
     EXECUTOR_MEMORY_LIMIT_MB: int = int(os.getenv("EXECUTOR_MEMORY_LIMIT_MB", "256"))
@@ -95,10 +152,27 @@ class Settings:
     ATTENDANCE_EDIT_WINDOW_HOURS: int = int(os.getenv("ATTENDANCE_EDIT_WINDOW_HOURS", "48"))
 
     # Secure initial setup token (never allow public admin signup)
-    ADMIN_SETUP_TOKEN: str = os.getenv("ADMIN_SETUP_TOKEN", "VEMU-INITIAL-SETUP-TOKEN-CHANGE-ME")
+    ADMIN_SETUP_TOKEN: str = os.getenv(
+        "ADMIN_SETUP_TOKEN",
+        DEFAULT_ADMIN_SETUP_TOKEN,
+    )
 
 
 settings = Settings()
+
+if settings.ENVIRONMENT == "production":
+    _production_errors = production_config_errors(
+        settings.JWT_SECRET_KEY,
+        settings.ADMIN_SETUP_TOKEN,
+        settings.EXECUTOR_SHARED_SECRET,
+        settings.CORS_ORIGINS,
+    )
+    if _production_errors:
+        raise RuntimeError(
+            "Refusing to start with insecure production configuration:\n- "
+            + "\n- ".join(_production_errors)
+        )
+
 settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 (settings.UPLOAD_DIR / "documents").mkdir(parents=True, exist_ok=True)
 (settings.UPLOAD_DIR / "images").mkdir(parents=True, exist_ok=True)

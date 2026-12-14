@@ -37,6 +37,7 @@ import {
 } from "../pages/PublicPages";
 import { LoginPage } from "../pages/LoginPage";
 import { AdminSetupPage } from "../pages/AdminSetupPage";
+import { NotFoundPage } from "../pages/NotFoundPage";
 import { HodAndAdminOverview, StudentDashboardHome, StudentResultsView } from "../dashboard/Portals";
 import { StudentAcademicResourcesPage, StudentCollegeExtrasView, StudentExtraModulesPage, StudentNotificationsPage, StudentProfilePage } from "../dashboard/StudentPortalPages";
 import { PlacementPrepPage } from "../dashboard/PlacementPrepPage";
@@ -112,6 +113,7 @@ export const AppRouter: React.FC = () => (
         <Route path="/events" element={<EventsPage />} />
         <Route path="/gallery" element={<GalleryPage />} />
         <Route path="/contact" element={<ContactPage />} />
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
 
       <Route path="/students" element={<Navigate to="/student/login" replace />} />

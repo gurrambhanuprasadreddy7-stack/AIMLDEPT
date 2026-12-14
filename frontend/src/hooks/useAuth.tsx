@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
-import { apiRequest, clearTokens, getAccessToken, setTokens } from "../services/api";
+import { ApiError, apiRequest, clearTokens, getAccessToken, setTokens } from "../services/api";
 
 export interface AuthUser {
   id: number;
@@ -36,9 +36,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const me = await apiRequest<AuthUser>("/auth/me");
       setUser(me);
-    } catch {
-      clearTokens();
-      setUser(null);
+    } catch (error) {
+      // A rejected/expired session is the only reason to discard credentials.
+      // Keeping them through a network drop or a 5xx lets the user retry.
+      if (error instanceof ApiError && [401, 403].includes(error.status)) {
+        clearTokens();
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }

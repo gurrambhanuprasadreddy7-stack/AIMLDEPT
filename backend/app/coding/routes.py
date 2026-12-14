@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.coding.executor_client import submit_to_isolated_executor
 from app.core.auth import require_roles
+from app.core.config import settings
 from app.database.db import db_session, log_audit, row_to_dict, rows_to_dicts, utc_now
 
 router = APIRouter(prefix="/coding", tags=["Coding Examinations"])
@@ -31,12 +32,16 @@ class CodingProblemCreate(BaseModel):
     output_format: str = ""
     constraints: str = ""
     allowed_languages: list[str] = ["c", "python", "java"]
-    time_limit_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
-    memory_limit_mb: int = Field(default=256, ge=64, le=512)
+    time_limit_seconds: float = Field(
+        default=float(settings.EXECUTOR_TIMEOUT_SECONDS), ge=0.5, le=10.0
+    )
+    memory_limit_mb: int = Field(
+        default=settings.EXECUTOR_MEMORY_LIMIT_MB, ge=64, le=512
+    )
     total_marks: float = Field(default=20.0, gt=0)
     partial_marking: bool = True
     starter_code: dict[str, str] = {}
-    test_cases: list[TestCaseCreate]
+    test_cases: list[TestCaseCreate] = Field(..., max_length=100)
 
 
 class CodeSubmissionRequest(BaseModel):

@@ -286,26 +286,56 @@ def looks_like_dev_server(command: str) -> bool:
     )
 
 
+def _can_bind(host: str, port: int) -> tuple[bool, OSError | None]:
+    """Try to bind *port*; return ``(ok, error)`` without listening."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, port))
+            return True, None
+        except OSError as exc:
+            return False, exc
+
+
+def _describe_owner(pid: int, command: str) -> str:
+    return f"PID {pid}" + (f": {command}" if command else "")
+
+
 def ensure_port_available(
-    host: str, port: int, label: str, *, free: bool = False
+    host: str,
+    port: int,
+    label: str,
+    *,
+    free: bool = False,
+    wait_seconds: float = 10.0,
 ) -> None:
-    bind_error: OSError | None = None
-    for attempt in range(2):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind((host, port))
-                return
-            except OSError as exc:
-                bind_error = exc
+    """Require that *port* can be bound.
+
+    When ``free`` is true, development servers found on the port are stopped
+    first. A socket can briefly remain unbindable after its listener exits
+    (for example Windows keeps recently closed connections around), so retry
+    until both the bind succeeds or the wait expires.
+    """
+    deadline = time.monotonic() + wait_seconds
+    last_error: OSError | None = None
+    stopped: set[int] = set()
+
+    while True:
+        ok, last_error = _can_bind(host, port)
+        if ok:
+            return
 
         owner = port_owner(port)
         if owner is None:
-            break
+            # Nothing is listening. This is normally a transient socket state
+            # after a stop; wait for it to clear instead of reporting a false
+            # "port in use" error.
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+            continue
 
         pid, command = owner
-        details = f"PID {pid}"
-        if command:
-            details += f": {command}"
+        details = _describe_owner(pid, command)
 
         if not free:
             fail(
@@ -319,31 +349,81 @@ def ensure_port_available(
                 "it automatically because it does not look like a development "
                 "service; stop it manually and retry."
             )
+        if pid in stopped:
+            # We already asked this process to stop; give it a moment.
+            if time.monotonic() >= deadline:
+                fail(
+                    f"{label} port {port} is still held by {details} after "
+                    "attempting to stop it. Stop that process manually and retry."
+                )
+            time.sleep(0.25)
+            continue
 
         log(f"Stopping {label} port {port} owner ({details}) ...")
         stop_listener(pid)
-        if attempt == 0:
-            time.sleep(0.75)
+        stopped.add(pid)
+        deadline = time.monotonic() + wait_seconds
+        time.sleep(0.5)
 
     owner = port_owner(port)
     if owner is not None:
         pid, command = owner
-        details = f"PID {pid}" + (f": {command}" if command else "")
         fail(
-            f"{label} port {port} is still in use by {details} after "
-            "attempting to stop it. Stop that process manually and retry."
+            f"{label} port {port} is still in use by {_describe_owner(pid, command)} "
+            "after attempting to stop it. Stop that process manually and retry."
         )
     fail(
-        f"{label} port {port} is already in use. Stop the existing "
-        f"service and retry. ({bind_error})"
+        f"{label} port {port} is not available. Wait a moment and retry. "
+        f"({last_error})"
     )
+
+
+def stop_port(port: int, label: str, *, wait_seconds: float = 10.0) -> None:
+    """Stop development servers listening on *port*.
+
+    Unlike :func:`ensure_port_available` this does not require a test bind to
+    succeed: its only job is to make sure nothing is listening. That keeps
+    ``--stop`` reliable even while the OS is retiring a closed socket.
+    """
+    deadline = time.monotonic() + wait_seconds
+    stopped: set[int] = set()
+
+    while True:
+        owner = port_owner(port)
+        if owner is None:
+            return
+
+        pid, command = owner
+        details = _describe_owner(pid, command)
+        if not looks_like_dev_server(command):
+            fail(
+                f"{label} port {port} is held by {details}. Refusing to stop "
+                "it automatically because it does not look like a development "
+                "service; stop it manually and retry."
+            )
+        if pid in stopped:
+            if time.monotonic() >= deadline:
+                fail(
+                    f"{label} port {port} is still held by {details} after "
+                    "attempting to stop it. Stop that process manually and retry."
+                )
+            time.sleep(0.25)
+            continue
+
+        log(f"Stopping {label} port {port} owner ({details}) ...")
+        stop_listener(pid)
+        stopped.add(pid)
+        # Resetting the deadline is safe: each new PID is a new process, and a
+        # PID we already stopped can only consume the original wait budget.
+        deadline = max(deadline, time.monotonic() + wait_seconds)
+        time.sleep(0.5)
 
 
 def stop_development_ports() -> None:
     """Stop development servers holding the API, executor, or frontend port."""
-    ensure_port_available("127.0.0.1", 8000, "API", free=True)
-    ensure_port_available("127.0.0.1", 8100, "Executor", free=True)
-    ensure_port_available("0.0.0.0", 5173, "Frontend", free=True)
+    stop_port(8000, "API")
+    stop_port(8100, "Executor")
+    stop_port(5173, "Frontend")
 
 
 def start_process(name: str, args: list[str], cwd: Path) -> subprocess.Popen:

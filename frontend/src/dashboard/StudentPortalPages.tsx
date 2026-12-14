@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Bell, BookOpen, Calendar, Download, FileText, GraduationCap, User } from "lucide-react";
 import { useAuth } from "../hooks/useAuth";
-import { API_BASE, apiRequest } from "../services/api";
+import { API_BASE, apiRequest, downloadProtectedFile } from "../services/api";
 import { FadeInSection, StaggerGrid, StaggerItem } from "../components/MotionWrappers";
 
 export const StudentProfilePage: React.FC = () => {
@@ -208,7 +208,7 @@ export const StudentExtraModulesPage: React.FC = () => {
           <form onSubmit={submitCert} className="card-university h-full space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="font-heading text-base font-bold text-navy">Certificate Vault</h3>
-              <a href={`${API_BASE}/student/resume/pdf`} onClick={(e) => { e.preventDefault(); import("../services/api").then((m) => m.downloadProtectedFile("/student/resume/pdf", "VEMU_Placement_Resume.pdf")); }} className="btn-navy !py-1.5 !px-3 !text-xs">
+              <a href={`${API_BASE}/student/resume/pdf`} onClick={(e) => { e.preventDefault(); downloadProtectedFile("/student/resume/pdf", "VEMU_Placement_Resume.pdf").catch((err: unknown) => setMsg(`Error: ${(err as Error).message}`)); }} className="btn-navy !py-1.5 !px-3 !text-xs">
                 <Download className="h-3.5 w-3.5" /> Export Placement Resume PDF
               </a>
             </div>

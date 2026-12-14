@@ -49,19 +49,23 @@ def generate_temporary_password(length: int = 10) -> str:
 
 
 def get_client_ip(request: Request) -> str:
-    """Resolve the client IP, honouring a trusted local reverse proxy.
+    """Resolve the client IP, honouring a trusted reverse proxy.
 
-    The Vite development proxy sets ``X-Forwarded-For`` so different phones and
-    laptops keep independent login/general rate-limit buckets. Only trust the
-    header when ``TRUST_PROXY_HEADERS`` is enabled; otherwise use the socket
-    peer address.
+    The Vite development proxy and the production Nginx/Render proxy set
+    ``X-Forwarded-For`` so different clients keep independent rate-limit
+    buckets. Only trust the header when ``TRUST_PROXY_HEADERS`` is enabled;
+    otherwise use the socket peer address.
+
+    The *last* address is used. A trusted proxy appends the address it actually
+    saw, so taking the last entry prevents a client from spoofing its identity
+    by sending a forged ``X-Forwarded-For`` value of its own.
     """
     if settings.TRUST_PROXY_HEADERS:
         forwarded = request.headers.get("x-forwarded-for", "")
         if forwarded:
-            first = forwarded.split(",", 1)[0].strip()
-            if first:
-                return first[:64]
+            last = forwarded.rsplit(",", 1)[-1].strip()
+            if last:
+                return last[:64]
     return request.client.host if request.client else "unknown"
 
 

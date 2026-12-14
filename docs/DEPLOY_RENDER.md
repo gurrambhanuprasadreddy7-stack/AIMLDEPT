@@ -64,9 +64,10 @@ registration.
 - Deep link works (for example `/about`) — the Blueprint rewrites SPA routes to
   `index.html`.
 - Login works and the browser console shows no CORS errors.
-- Upload a gallery image in the admin portal and confirm it displays. Uploaded
-  media is served from the API origin; the frontend resolves `/uploads/...`
-  against `VITE_API_BASE_URL`.
+- Upload a gallery image in the admin portal and confirm it displays. Public
+  gallery media is served from `/uploads/images/...` on the API origin; the
+  frontend resolves it against `VITE_API_BASE_URL`. Portal-only documents are
+  never exposed by the static upload route.
 - Run a Python and a C coding submission. See [code execution](#code-execution)
   for Java.
 
