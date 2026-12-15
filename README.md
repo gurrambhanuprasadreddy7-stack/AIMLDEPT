@@ -226,7 +226,7 @@ Coding execution is disabled in this Blueprint because Render's native runtime
 cannot provide the required Docker sandbox. Use the Docker/VPS deployment to
 enable C, Python, and Java submissions.
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy957-svg/AIMLDEPT)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy7-stack/AIMLDEPT)
 
 A persistent disk requires a paid Render instance (about $7/month); the static
 site is free. The database lives in MongoDB Atlas (the free M0 tier is enough

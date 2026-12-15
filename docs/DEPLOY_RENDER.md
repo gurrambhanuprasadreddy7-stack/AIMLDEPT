@@ -24,7 +24,7 @@ to the frontend URL.
 
 Sign in to [Render](https://dashboard.render.com) with GitHub, then use:
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy957-svg/AIMLDEPT)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy7-stack/AIMLDEPT)
 
 Or manually:
 
@@ -33,7 +33,7 @@ Or manually:
    dynamic, so allow `0.0.0.0/0` or your static egress range). Copy the
    `mongodb+srv://...` connection string.
 2. Dashboard → **New** → **Blueprint**.
-3. Connect the GitHub repo `gurrambhanuprasadreddy957-svg/AIMLDEPT`.
+3. Connect the GitHub repo `gurrambhanuprasadreddy7-stack/AIMLDEPT`.
 4. When prompted for `MONGODB_URI`, paste the Atlas connection string (include
    a database name or rely on `MONGODB_DB=vemu_aiml`).
 5. Review the two services and the 1 GB disk, then click **Apply**.
