@@ -58,11 +58,20 @@ class RefreshRequest(BaseModel):
     refresh_token: str = Field(..., min_length=10, max_length=4096)
 
 
+class SetupStaffAccount(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=10, max_length=128)
+
+
 class InitialAdminSetupRequest(BaseModel):
     setup_token: str
     email: str = Field(..., min_length=5, max_length=254)
     full_name: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=10, max_length=128)
+    # Optional linked staff logins created together with the first Super Admin.
+    hod: SetupStaffAccount | None = None
+    faculty: SetupStaffAccount | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -70,51 +79,209 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=8, max_length=128)
 
 
+def _setup_user_document(
+    *, email: str, full_name: str, password: str, role: str, now: str
+) -> dict:
+    return {
+        "email": email,
+        "username": None,
+        "full_name": full_name,
+        "password_hash": hash_password(password),
+        "role": role,
+        "is_active": 1,
+        "must_change_password": 0,
+        "password_changed_at": None,
+        "token_version": 0,
+        "phone": "",
+        "avatar_url": "",
+        "last_login_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def _insert_setup_faculty_profile(
+    db, *, user_id: int, email: str, full_name: str, role: str, now: str
+) -> int:
+    is_hod = role == "HOD"
+    base_code = "VEMU-AIML-HOD" if is_hod else "VEMU-AIML-FAC1"
+    employee_code = base_code
+    suffix = 1
+    while db.exists("faculty", {"employee_code": employee_code}):
+        employee_code = f"{base_code}-{suffix}"
+        suffix += 1
+    return db.insert(
+        "faculty",
+        {
+            "user_id": user_id,
+            "employee_code": employee_code,
+            "name": full_name,
+            "designation": "Professor & Head of Department" if is_hod else "Assistant Professor",
+            "qualifications": "",
+            "specialization": "Artificial Intelligence & Machine Learning",
+            "experience_years": 0.0,
+            "email": email,
+            "photo_url": "",
+            "research_interests": "",
+            "publications_json": [],
+            "certifications_json": [],
+            "achievements_json": [],
+            "bio": "",
+            "is_placeholder": 0,
+            "is_portal_only": 0,
+            "is_published": 1,
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+
 @router.post("/setup-admin", status_code=status.HTTP_201_CREATED)
 def setup_first_admin(payload: InitialAdminSetupRequest, request: Request):
-    """Secure one-time Super Admin bootstrap. Public admin registration is disabled."""
+    """Secure one-time bootstrap for Super Admin, with optional HOD and Faculty logins."""
     if not hmac.compare_digest(
         payload.setup_token.encode("utf-8"),
         settings.ADMIN_SETUP_TOKEN.encode("utf-8"),
     ):
         raise HTTPException(status_code=403, detail="Invalid setup token.")
+
+    planned: list[tuple[str, str, str, str]] = [
+        (
+            "SUPER_ADMIN",
+            payload.full_name.strip(),
+            payload.email.lower().strip(),
+            payload.password,
+        )
+    ]
+    for role, account in (("HOD", payload.hod), ("FACULTY", payload.faculty)):
+        if account is None:
+            continue
+        planned.append(
+            (
+                role,
+                account.full_name.strip(),
+                account.email.lower().strip(),
+                account.password,
+            )
+        )
+
+    seen_emails: set[str] = set()
+    for role, full_name, email, password in planned:
+        if not full_name:
+            raise HTTPException(status_code=422, detail=f"{role} full name is required.")
+        if email in seen_emails:
+            raise HTTPException(
+                status_code=422,
+                detail="Each account must use a unique email address.",
+            )
+        seen_emails.add(email)
+        policy_error = password_policy_error(password)
+        if policy_error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{role} account: {policy_error}",
+            )
+
     with db_session() as db:
         if db.count("users", {"role": "SUPER_ADMIN"}) > 0:
             raise HTTPException(
                 status_code=409,
                 detail="Initial Super Admin already exists. Public admin registration is disabled.",
             )
+        for _role, _name, email, _password in planned:
+            if db.exists("users", {"email": email}):
+                raise HTTPException(
+                    status_code=409,
+                    detail="An account with this email already exists.",
+                )
+
         now = utc_now()
-        admin_id = db.insert(
-            "users",
-            {
-                "email": payload.email.lower().strip(),
-                "username": None,
-                "full_name": payload.full_name.strip(),
-                "password_hash": hash_password(payload.password),
+        created_user_ids: list[int] = []
+        created_faculty_ids: list[int] = []
+        accounts: dict[str, dict] = {}
+        try:
+            admin_id = db.insert(
+                "users",
+                _setup_user_document(
+                    email=planned[0][2],
+                    full_name=planned[0][1],
+                    password=planned[0][3],
+                    role="SUPER_ADMIN",
+                    now=now,
+                ),
+            )
+            created_user_ids.append(admin_id)
+            accounts["super_admin"] = {
+                "user_id": admin_id,
+                "email": planned[0][2],
                 "role": "SUPER_ADMIN",
-                "is_active": 1,
-                "must_change_password": 0,
-                "password_changed_at": None,
-                "token_version": 0,
-                "phone": "",
-                "avatar_url": "",
-                "last_login_at": None,
-                "created_at": now,
-                "updated_at": now,
-            },
-        )
-        log_audit(
-            db,
-            admin_id,
-            "SUPER_ADMIN",
-            "SETUP_INITIAL_ADMIN",
-            "user",
-            str(admin_id),
-            {"email": payload.email.lower().strip()},
-            get_client_ip(request),
-        )
-    return {"message": "Super Admin created successfully.", "user_id": admin_id}
+            }
+            log_audit(
+                db,
+                admin_id,
+                "SUPER_ADMIN",
+                "SETUP_INITIAL_ADMIN",
+                "user",
+                str(admin_id),
+                {"email": planned[0][2]},
+                get_client_ip(request),
+            )
+
+            for role, full_name, email, password in planned[1:]:
+                uid = db.insert(
+                    "users",
+                    _setup_user_document(
+                        email=email,
+                        full_name=full_name,
+                        password=password,
+                        role=role,
+                        now=now,
+                    ),
+                )
+                created_user_ids.append(uid)
+                fid = _insert_setup_faculty_profile(
+                    db,
+                    user_id=uid,
+                    email=email,
+                    full_name=full_name,
+                    role=role,
+                    now=now,
+                )
+                created_faculty_ids.append(fid)
+                accounts[role.lower()] = {
+                    "user_id": uid,
+                    "faculty_id": fid,
+                    "email": email,
+                    "role": role,
+                }
+                log_audit(
+                    db,
+                    admin_id,
+                    "SUPER_ADMIN",
+                    f"SETUP_{role}_ACCOUNT",
+                    "faculty",
+                    str(fid),
+                    {"email": email, "role": role},
+                    get_client_ip(request),
+                )
+        except Exception:
+            # Keep setup retryable if a later insert fails mid-way.
+            for fid in reversed(created_faculty_ids):
+                db.delete_one("faculty", {"id": fid})
+            for uid in reversed(created_user_ids):
+                db.delete_one("users", {"id": uid})
+            raise
+
+    created_roles = ["Super Admin"]
+    if "hod" in accounts:
+        created_roles.append("HOD")
+    if "faculty" in accounts:
+        created_roles.append("Faculty")
+    message = (
+        f"{', '.join(created_roles)} account{'s' if len(created_roles) > 1 else ''} "
+        "created successfully."
+    )
+    return {"message": message, "user_id": admin_id, "accounts": accounts}
 
 
 @router.post("/login")

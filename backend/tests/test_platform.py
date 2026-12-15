@@ -103,6 +103,81 @@ def test_rbac_and_no_public_admin_signup():
     assert client.get("/api/v1/examinations/questions", headers=stu_hdrs).status_code == 403
 
 
+def test_initial_setup_also_creates_hod_and_faculty_accounts():
+    import uuid
+
+    from starlette.requests import Request
+
+    from app.api.auth_routes import (
+        InitialAdminSetupRequest,
+        SetupStaffAccount,
+        setup_first_admin,
+    )
+    from app.core.config import settings
+    from app.database.db import db_session, get_database
+    from app.database.init_db import initialize_database
+
+    temp_db = f"vemu_setup_test_{uuid.uuid4().hex}"
+    initialize_database(temp_db)
+    original_db = settings.MONGODB_DB
+    settings.MONGODB_DB = temp_db
+    try:
+        payload = InitialAdminSetupRequest(
+            setup_token="TEST-SETUP-TOKEN-999",
+            email="setup-admin@example.com",
+            full_name="Setup Admin",
+            password="StrongAdminPass1!",
+            hod=SetupStaffAccount(
+                email="setup-hod@example.com",
+                full_name="Setup HOD",
+                password="StrongHodPass1!",
+            ),
+            faculty=SetupStaffAccount(
+                email="setup-fac@example.com",
+                full_name="Setup Faculty",
+                password="StrongFacPass1!",
+            ),
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/auth/setup-admin",
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "query_string": b"",
+                "root_path": "",
+            }
+        )
+        result = setup_first_admin(payload, request)
+        assert set(result["accounts"]) == {"super_admin", "hod", "faculty"}
+
+        with db_session() as db:
+            users = {u["role"]: u for u in db.find("users", sort=[("id", 1)])}
+            assert set(users) == {"SUPER_ADMIN", "HOD", "FACULTY"}
+            hod_profile = db.find_one("faculty", {"user_id": users["HOD"]["id"]})
+            faculty_profile = db.find_one("faculty", {"user_id": users["FACULTY"]["id"]})
+            assert hod_profile and faculty_profile
+            assert hod_profile["employee_code"] == "VEMU-AIML-HOD"
+            assert faculty_profile["employee_code"] == "VEMU-AIML-FAC1"
+
+        for email, password, role in [
+            ("setup-admin@example.com", "StrongAdminPass1!", "SUPER_ADMIN"),
+            ("setup-hod@example.com", "StrongHodPass1!", "HOD"),
+            ("setup-fac@example.com", "StrongFacPass1!", "FACULTY"),
+        ]:
+            login = client.post(
+                "/api/v1/auth/login", json={"email": email, "password": password}
+            )
+            assert login.status_code == 200, login.text
+            assert login.json()["user"]["role"] == role
+    finally:
+        settings.MONGODB_DB = original_db
+        get_database(temp_db).client.drop_database(temp_db)
+
+
 def test_attendance_marking_duplicate_prevention_and_exports():
     fac_hdrs = _login("faculty@vemu-aiml.local", "Faculty@Vemu2026!")
     hod_hdrs = _login("hod@vemu-aiml.local", "Hod@Vemu2026!")

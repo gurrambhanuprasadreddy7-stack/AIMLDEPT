@@ -13,7 +13,7 @@ export const PeopleAndCmsPanel: React.FC = () => {
   const [msg, setMsg] = useState("");
 
   const [stuForm, setStuForm] = useState({ email: "", full_name: "", password: "", roll_number: "", batch_year: "2024-2028" });
-  const [facForm, setFacForm] = useState({ email: "", full_name: "", password: "", employee_code: "", designation: "Assistant Professor", specialization: "AI & ML" });
+  const [facForm, setFacForm] = useState({ email: "", full_name: "", password: "", role: "FACULTY", employee_code: "", designation: "Assistant Professor", specialization: "AI & ML" });
   const [docForm, setDocForm] = useState({ title: "", category: "Syllabus", semester_number: "5", subject_code: "" });
   const [docFile, setDocFile] = useState<File | null>(null);
   const [heroUrl, setHeroUrl] = useState("");
@@ -58,8 +58,8 @@ export const PeopleAndCmsPanel: React.FC = () => {
   const addFaculty = async (e: React.FormEvent) => {
     e.preventDefault();
     await apiRequest("/admin/faculty", { method: "POST", body: JSON.stringify(facForm) });
-    setMsg("Faculty member added.");
-    setFacForm({ email: "", full_name: "", password: "", employee_code: "", designation: "Assistant Professor", specialization: "AI & ML" });
+    setMsg(`${facForm.role === "HOD" ? "HOD" : "Faculty"} account created.`);
+    setFacForm({ email: "", full_name: "", password: "", role: "FACULTY", employee_code: "", designation: "Assistant Professor", specialization: "AI & ML" });
     loadAll();
   };
 
@@ -291,14 +291,19 @@ export const PeopleAndCmsPanel: React.FC = () => {
           </form>
 
           <form onSubmit={addFaculty} className="card-university space-y-3">
-            <h3 className="font-heading text-base font-bold text-navy">Add Faculty Member ({faculty.length} total)</h3>
+            <h3 className="font-heading text-base font-bold text-navy">Add Faculty / HOD Account</h3>
             <div className="grid grid-cols-2 gap-2">
+              <select value={facForm.role} onChange={(e) => setFacForm({ ...facForm, role: e.target.value })} className="rounded-lg border px-3 py-2 text-sm">
+                <option value="FACULTY">Faculty Login</option>
+                <option value="HOD">HOD Login</option>
+              </select>
               <input required value={facForm.employee_code} onChange={(e) => setFacForm({ ...facForm, employee_code: e.target.value })} placeholder="Employee Code" className="rounded-lg border px-3 py-2 text-sm" />
               <input required value={facForm.full_name} onChange={(e) => setFacForm({ ...facForm, full_name: e.target.value })} placeholder="Full Name" className="rounded-lg border px-3 py-2 text-sm" />
               <input required type="email" value={facForm.email} onChange={(e) => setFacForm({ ...facForm, email: e.target.value })} placeholder="Email" className="rounded-lg border px-3 py-2 text-sm" />
+              <input required type="password" minLength={10} value={facForm.password} onChange={(e) => setFacForm({ ...facForm, password: e.target.value })} placeholder="Initial Password" className="rounded-lg border px-3 py-2 text-sm" />
               <input required value={facForm.designation} onChange={(e) => setFacForm({ ...facForm, designation: e.target.value })} placeholder="Designation" className="rounded-lg border px-3 py-2 text-sm" />
             </div>
-            <button type="submit" className="btn-navy !text-xs">Add Faculty Profile</button>
+            <button type="submit" className="btn-navy !text-xs">Create Faculty / HOD Account</button>
           </form>
         </div>
       )}

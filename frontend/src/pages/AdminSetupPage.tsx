@@ -9,7 +9,7 @@ import { VemuLogo } from "../components/VemuLogo";
 export const AdminSetupPage: React.FC = () => {
   usePageMeta({
     title: "First Administrator Setup — VEMU AI&ML",
-    description: "Secure one-time Super Admin bootstrap for the VEMU AI&ML departmental platform.",
+    description: "Secure one-time Super Admin, HOD, and Faculty account bootstrap for the VEMU AI&ML departmental platform.",
     noIndex: true
   });
 
@@ -19,7 +19,13 @@ export const AdminSetupPage: React.FC = () => {
     full_name: "",
     email: "",
     password: "",
-    confirm_password: ""
+    confirm_password: "",
+    hod_full_name: "",
+    hod_email: "",
+    hod_password: "",
+    faculty_full_name: "",
+    faculty_email: "",
+    faculty_password: ""
   });
   const [status, setStatus] = useState("");
   const [success, setSuccess] = useState(false);
@@ -34,23 +40,39 @@ export const AdminSetupPage: React.FC = () => {
     }
     setLoading(true);
     try {
-      await apiRequest("/auth/setup-admin", {
+      const res = await apiRequest<{ message?: string }>("/auth/setup-admin", {
         method: "POST",
         body: JSON.stringify({
           setup_token: form.setup_token,
           full_name: form.full_name,
           email: form.email,
-          password: form.password
+          password: form.password,
+          hod: {
+            full_name: form.hod_full_name,
+            email: form.hod_email,
+            password: form.hod_password
+          },
+          faculty: {
+            full_name: form.faculty_full_name,
+            email: form.faculty_email,
+            password: form.faculty_password
+          }
         })
       });
       setSuccess(true);
-      setStatus("Super Admin created successfully. You can now sign in with the new credentials.");
+      setStatus(
+        res?.message ||
+          "Super Admin, HOD, and Faculty accounts created successfully. You can now sign in with the new credentials."
+      );
     } catch (err: any) {
       setStatus(`Setup failed: ${err.message}`);
     } finally {
       setLoading(false);
     }
   };
+
+  const inputClass =
+    "mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20";
 
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-navy px-4 py-12">
@@ -61,7 +83,7 @@ export const AdminSetupPage: React.FC = () => {
         initial={{ opacity: 0, y: 22, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-        className="relative w-full max-w-lg rounded-2xl bg-white p-8 shadow-2xl"
+        className="relative w-full max-w-2xl rounded-2xl bg-white p-8 shadow-2xl"
       >
         <div className="flex items-center gap-3">
           <VemuLogo className="h-12 w-auto" />
@@ -79,7 +101,8 @@ export const AdminSetupPage: React.FC = () => {
         >
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-royal" />
           <p className="text-xs leading-5 text-mutedtext">
-            This one-time setup creates the first Super Admin. It requires the private{" "}
+            This one-time setup creates the first Super Admin together with the HOD and Faculty accounts. It requires
+            the private{" "}
             <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px]">ADMIN_SETUP_TOKEN</code> configured on
             the backend. Public administrator registration is disabled, and setup is rejected if a Super Admin already
             exists.
@@ -95,11 +118,11 @@ export const AdminSetupPage: React.FC = () => {
           >
             <div className="rounded-lg bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{status}</div>
             <button onClick={() => navigate("/login")} className="btn-primary w-full !py-3">
-              Go to Administrator Login
+              Go to Login
             </button>
           </motion.div>
         ) : (
-          <form onSubmit={submit} className="mt-6 space-y-4">
+          <form onSubmit={submit} className="mt-6 space-y-5">
             <div>
               <label className="block text-xs font-semibold text-navy">Setup Token</label>
               <div className="relative mt-1">
@@ -114,53 +137,139 @@ export const AdminSetupPage: React.FC = () => {
                 />
               </div>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-navy">Full Name</label>
-              <input
-                required
-                value={form.full_name}
-                onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-                placeholder="Administrator name"
-                className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-navy">Institutional Email</label>
-              <input
-                required
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="admin@vemu.org"
-                className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
-              />
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
+
+            <fieldset className="space-y-3 rounded-xl border border-line p-4">
+              <legend className="px-1 font-heading text-sm font-bold text-navy">Super Admin Account</legend>
               <div>
-                <label className="block text-xs font-semibold text-navy">Password</label>
+                <label className="block text-xs font-semibold text-navy">Full Name</label>
                 <input
                   required
-                  type="password"
-                  minLength={10}
-                  value={form.password}
-                  onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  placeholder="At least 10 characters"
-                  className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+                  value={form.full_name}
+                  onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                  placeholder="Administrator name"
+                  className={inputClass}
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-navy">Confirm Password</label>
+                <label className="block text-xs font-semibold text-navy">Institutional Email</label>
                 <input
                   required
-                  type="password"
-                  minLength={10}
-                  value={form.confirm_password}
-                  onChange={(e) => setForm({ ...form, confirm_password: e.target.value })}
-                  placeholder="Repeat password"
-                  className="mt-1 w-full rounded-lg border border-line px-3 py-2.5 text-sm focus:border-royal focus:outline-none focus:ring-2 focus:ring-royal/20"
+                  type="email"
+                  value={form.email}
+                  onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  placeholder="admin@vemu.org"
+                  className={inputClass}
                 />
               </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={10}
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder="At least 10 characters"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Confirm Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={10}
+                    value={form.confirm_password}
+                    onChange={(e) => setForm({ ...form, confirm_password: e.target.value })}
+                    placeholder="Repeat password"
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+            </fieldset>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <fieldset className="space-y-3 rounded-xl border border-line p-4">
+                <legend className="px-1 font-heading text-sm font-bold text-navy">HOD Account</legend>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Full Name</label>
+                  <input
+                    required
+                    value={form.hod_full_name}
+                    onChange={(e) => setForm({ ...form, hod_full_name: e.target.value })}
+                    placeholder="Head of Department name"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Email</label>
+                  <input
+                    required
+                    type="email"
+                    value={form.hod_email}
+                    onChange={(e) => setForm({ ...form, hod_email: e.target.value })}
+                    placeholder="hod@vemu.org"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={10}
+                    value={form.hod_password}
+                    onChange={(e) => setForm({ ...form, hod_password: e.target.value })}
+                    placeholder="At least 10 characters"
+                    className={inputClass}
+                  />
+                </div>
+              </fieldset>
+
+              <fieldset className="space-y-3 rounded-xl border border-line p-4">
+                <legend className="px-1 font-heading text-sm font-bold text-navy">Faculty Account</legend>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Full Name</label>
+                  <input
+                    required
+                    value={form.faculty_full_name}
+                    onChange={(e) => setForm({ ...form, faculty_full_name: e.target.value })}
+                    placeholder="Faculty member name"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Email</label>
+                  <input
+                    required
+                    type="email"
+                    value={form.faculty_email}
+                    onChange={(e) => setForm({ ...form, faculty_email: e.target.value })}
+                    placeholder="faculty@vemu.org"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy">Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={10}
+                    value={form.faculty_password}
+                    onChange={(e) => setForm({ ...form, faculty_password: e.target.value })}
+                    placeholder="At least 10 characters"
+                    className={inputClass}
+                  />
+                </div>
+              </fieldset>
             </div>
+
+            <p className="text-[11px] leading-4 text-mutedtext">
+              Each account must use a unique email address and a strong password (at least 10 characters with upper
+              case, lower case, and a digit).
+            </p>
+
             <AnimatePresence>
               {status && (
                 <motion.div
@@ -174,7 +283,8 @@ export const AdminSetupPage: React.FC = () => {
               )}
             </AnimatePresence>
             <button type="submit" disabled={loading} className="btn-primary w-full !py-3">
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />} {loading ? "Creating administrator..." : "Create First Super Admin"}
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}{" "}
+              {loading ? "Creating accounts..." : "Create Super Admin, HOD & Faculty Accounts"}
             </button>
           </form>
         )}

@@ -225,18 +225,40 @@ def create_student(payload: StudentCreate, user: dict = Depends(require_roles("S
 
 @router.post("/faculty", status_code=201)
 def create_faculty(payload: FacultyCreate, user: dict = Depends(require_roles("SUPER_ADMIN"))):
+    role = payload.role.strip().upper()
+    if role not in {"FACULTY", "HOD"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Faculty account role must be FACULTY or HOD.",
+        )
+    email = payload.email.lower().strip()
+    employee_code = payload.employee_code.strip()
+    if payload.password:
+        policy_error = password_policy_error(payload.password)
+        if policy_error:
+            raise HTTPException(status_code=422, detail=policy_error)
     with db_session() as db:
+        if db.exists("faculty", {"employee_code": employee_code}):
+            raise HTTPException(
+                status_code=409,
+                detail="A faculty member with this employee code already exists.",
+            )
+        if payload.password and db.exists("users", {"email": email}):
+            raise HTTPException(
+                status_code=409,
+                detail="A user account with this email already exists.",
+            )
         now = utc_now()
         uid = None
         if payload.password:
             uid = db.insert(
                 "users",
                 {
-                    "email": payload.email.lower().strip(),
+                    "email": email,
                     "username": None,
                     "full_name": payload.full_name.strip(),
                     "password_hash": hash_password(payload.password),
-                    "role": payload.role,
+                    "role": role,
                     "is_active": 1,
                     "must_change_password": 0,
                     "password_changed_at": None,
@@ -252,13 +274,13 @@ def create_faculty(payload: FacultyCreate, user: dict = Depends(require_roles("S
             "faculty",
             {
                 "user_id": uid,
-                "employee_code": payload.employee_code.strip(),
+                "employee_code": employee_code,
                 "name": payload.full_name.strip(),
                 "designation": payload.designation.strip(),
                 "qualifications": payload.qualifications,
                 "specialization": payload.specialization,
                 "experience_years": payload.experience_years,
-                "email": payload.email.lower().strip(),
+                "email": email,
                 "photo_url": "",
                 "research_interests": payload.research_interests,
                 "publications_json": list(payload.publications),
@@ -272,8 +294,16 @@ def create_faculty(payload: FacultyCreate, user: dict = Depends(require_roles("S
                 "updated_at": now,
             },
         )
-        log_audit(db, user["id"], user["role"], "CREATE_FACULTY", "faculty", str(fid))
-    return {"faculty_id": fid, "user_id": uid}
+        log_audit(
+            db,
+            user["id"],
+            user["role"],
+            "CREATE_FACULTY",
+            "faculty",
+            str(fid),
+            {"role": role, "login_created": bool(uid)},
+        )
+    return {"faculty_id": fid, "user_id": uid, "role": role}
 
 
 @router.delete("/faculty/{faculty_id}")

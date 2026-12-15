@@ -198,14 +198,17 @@ records**. The first account is created once through the secure setup flow:
    On first use it creates `backend/.env` with a random `ADMIN_SETUP_TOKEN` and
    prints the token once. If you already have `backend/.env`, use the value
    already stored there.
-2. Open `/admin/setup` and submit the token, name, email, and a strong password.
-3. Rotate or remove the setup token after the account exists. The endpoint returns
+2. Open `/admin/setup` and submit the token plus the Super Admin, HOD, and
+   Faculty account details (name, unique email, and a strong password for each).
+   All three accounts and their linked faculty profiles are created together.
+3. Rotate or remove the setup token after the accounts exist. The endpoint returns
    `409` once a Super Admin has been created.
 
-After signing in, create HOD, faculty, placement, and student accounts from the
-admin portal and add real department content. There are no pre-seeded demo logins,
-students, attendance records, MCQs, or coding problems. The automated test suite
-builds its own isolated fixtures and never touches the development database.
+Additional faculty/HOD, placement coordinator, and student accounts can be created
+from the admin portal, along with real department content. There are no pre-seeded
+demo logins, students, attendance records, MCQs, or coding problems. The automated
+test suite builds its own isolated fixtures and never touches the development
+database.
 
 The equivalent API call is documented in
 [`docs/DEPLOYMENT_GODADDY.md`](docs/DEPLOYMENT_GODADDY.md).

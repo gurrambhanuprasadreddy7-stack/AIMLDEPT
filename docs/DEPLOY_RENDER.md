@@ -59,7 +59,8 @@ Then push the change and sync the Blueprint.
 2. In Render → **vemu-aiml-api** → **Environment**, reveal and copy
    `ADMIN_SETUP_TOKEN`.
 3. Open `https://vemu-aiml-web.onrender.com/admin/setup` and submit the setup
-   token, admin email, full name, and a strong unique password.
+   token together with the Super Admin, HOD, and Faculty details (full name,
+   unique email, and a strong unique password for each).
 4. After the first Super Admin exists, rotate the setup token:
    **Environment** → edit `ADMIN_SETUP_TOKEN` to a new random value → **Save**.
    This triggers a short redeploy. The old token can no longer create an admin.

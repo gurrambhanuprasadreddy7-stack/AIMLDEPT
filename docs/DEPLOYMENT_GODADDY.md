@@ -317,8 +317,9 @@ backend CORS. The router detects `students.*` and sends visitors to
 ## 7. First Super Admin
 
 Open `https://aiml.vemu.org/admin/setup` and submit the same
-`ADMIN_SETUP_TOKEN` configured in `.env`, a real admin email, and a strong unique
-password.
+`ADMIN_SETUP_TOKEN` configured in `.env`, together with the Super Admin, HOD,
+and Faculty account details (unique email and a strong unique password for each).
+All three accounts and the linked HOD/Faculty profiles are created in one step.
 
 Equivalent API request:
 
@@ -329,7 +330,17 @@ curl -X POST https://api-aiml.vemu.org/api/v1/auth/setup-admin \
     "setup_token": "YOUR_ONE_TIME_SETUP_TOKEN",
     "email": "admin@vemu.org",
     "full_name": "Department Super Admin",
-    "password": "StrongUniquePassword!2026"
+    "password": "StrongUniquePassword!2026",
+    "hod": {
+      "email": "hod@vemu.org",
+      "full_name": "Head of Department",
+      "password": "StrongHodPassword!2026"
+    },
+    "faculty": {
+      "email": "faculty@vemu.org",
+      "full_name": "Faculty Member",
+      "password": "StrongFacultyPassword!2026"
+    }
   }'
 ```
 
