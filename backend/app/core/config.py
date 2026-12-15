@@ -99,6 +99,24 @@ def production_config_errors(
     return errors
 
 
+def mongodb_config_errors(uri: str, database_name: str) -> list[str]:
+    """Return problems with the MongoDB connection settings."""
+    errors: list[str] = []
+    uri = (uri or "").strip()
+    database_name = (database_name or "").strip()
+    if not uri:
+        errors.append("MONGODB_URI must be configured.")
+    elif not uri.startswith(("mongodb://", "mongodb+srv://")):
+        errors.append(
+            "MONGODB_URI must start with mongodb:// or mongodb+srv://."
+        )
+    elif "CHANGE_ME" in uri.upper():
+        errors.append("MONGODB_URI still contains a CHANGE_ME placeholder.")
+    if not database_name:
+        errors.append("MONGODB_DB must name the MongoDB database.")
+    return errors
+
+
 class Settings:
     PROJECT_NAME: str = os.getenv(
         "PROJECT_NAME",
@@ -107,14 +125,12 @@ class Settings:
     API_V1_PREFIX: str = "/api/v1"
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
 
-    # Database: SQLite for local dev, PostgreSQL URL for production
-    DATABASE_URL: str = os.getenv(
-        "DATABASE_URL",
-        f"sqlite:///{BASE_DIR / 'vemu_aiml.db'}",
-    )
-    SQLITE_PATH: str = os.getenv(
-        "SQLITE_PATH",
-        str(BASE_DIR / "vemu_aiml.db"),
+    # Database: MongoDB (Atlas or self-hosted). The URI may contain credentials,
+    # so it is never logged or exposed by the API.
+    MONGODB_URI: str = os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017")
+    MONGODB_DB: str = os.getenv("MONGODB_DB", "vemu_aiml")
+    MONGODB_SERVER_SELECTION_TIMEOUT_MS: int = int(
+        os.getenv("MONGODB_SERVER_SELECTION_TIMEOUT_MS", "5000")
     )
 
     # JWT & Security
@@ -226,6 +242,9 @@ if settings.ENVIRONMENT == "production":
         settings.ALERT_WEBHOOK_SECRET,
         settings.EXECUTOR_SANDBOX,
         settings.EXECUTOR_ALLOW_UNSANDBOXED,
+    )
+    _production_errors += mongodb_config_errors(
+        settings.MONGODB_URI, settings.MONGODB_DB
     )
     if _production_errors:
         raise RuntimeError(

@@ -16,10 +16,8 @@ venv/
 *.egg-info/
 
 # ---------------------------------------------------------------------------
-# Runtime data (SQLite DB, uploads, executor scratch space)
+# Runtime data (uploads, executor scratch space, backups)
 # ---------------------------------------------------------------------------
-backend/vemu_aiml.db
-backend/vemu_aiml.db-*
 backend/uploads/*
 backend/executor/.exec_runs/
 backend/backups/

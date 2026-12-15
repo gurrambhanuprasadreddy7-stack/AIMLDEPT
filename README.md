@@ -54,13 +54,19 @@ a setup token.
 | Layer | Technology |
 | --- | --- |
 | Frontend | React 18, TypeScript, Vite, Tailwind CSS |
-| Backend | Python, FastAPI, JWT, parameterized SQLite access |
+| Backend | Python, FastAPI, JWT, MongoDB (PyMongo) |
 | Code execution | Separate FastAPI executor; Docker sandbox in production, process limits for local development |
 | Exports | openpyxl (Excel), ReportLab (PDF) |
 | Fonts | Self-hosted Inter and Poppins WOFF2 files |
 | Editor | Monaco bundled locally and lazy-loaded with the exam pages |
 
 ## Local development (Windows, Linux, or macOS — no Docker)
+
+The backend requires **MongoDB**: either a local server (`mongodb://127.0.0.1:27017`)
+or a MongoDB Atlas cluster. Set `MONGODB_URI` (and `MONGODB_DB`, default
+`vemu_aiml`) in `backend/.env` or the environment. On first use the launcher
+creates `backend/.env` from `.env.example`, which defaults to a local MongoDB;
+edit `MONGODB_URI` there if you use Atlas.
 
 ### Quick start (recommended)
 
@@ -209,8 +215,8 @@ The equivalent API call is documented in
 The repository includes a Render Blueprint ([`render.yaml`](render.yaml)) that
 creates two native services:
 
-- **`vemu-aiml-api`** — FastAPI backend with SQLite and uploads on a 1 GB
-  persistent disk.
+- **`vemu-aiml-api`** — FastAPI backend using MongoDB Atlas, with uploads and
+  backup archives on a 1 GB persistent disk.
 - **`vemu-aiml-web`** — React/Vite static site served from Render's CDN.
 
 Coding execution is disabled in this Blueprint because Render's native runtime
@@ -220,9 +226,11 @@ enable C, Python, and Java submissions.
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/gurrambhanuprasadreddy957-svg/vemu-AI-ML)
 
 A persistent disk requires a paid Render instance (about $7/month); the static
-site is free. See [Deploy on Render](docs/DEPLOY_RENDER.md) for the first-admin
-setup, environment variables, custom domains, backups, and coding status
-and troubleshooting.
+site is free. The database lives in MongoDB Atlas (the free M0 tier is enough
+for a single department) or another MongoDB deployment; Render's disk stores only
+uploads and backup archives. See [Deploy on Render](docs/DEPLOY_RENDER.md) for
+the first-admin setup, environment variables, custom domains, backups, and
+coding status and troubleshooting.
 
 ## Production safeguards
 
@@ -242,7 +250,7 @@ and troubleshooting.
   `/uploads/images` is public.
 - The backend sends HSTS, CSP, `nosniff`, frame-denial, referrer, permissions,
   and request-ID headers. Authenticated API responses are marked `no-store`.
-- `backup_cli.py` takes a consistent, checksummed SQLite + uploads archive,
+- `backup_cli.py` takes a consistent, checksummed MongoDB + uploads archive,
   verifies it, applies retention, and supports a guarded restore.
 - SMS/WhatsApp/email dispatches are signed and POSTed to a relay. Production
   returns `503` instead of reporting a local-only dispatch as delivered.
@@ -284,9 +292,10 @@ python backup_cli.py prune --days 30
 python backup_cli.py restore backups/vemu-backup-YYYYMMDD-HHMMSS.zip --force
 ```
 
-Stop the API and executor before restoring. The restore keeps the previous
-database as `*.pre-restore` and the previous uploads as `uploads.pre-restore`.
-A daily systemd timer is provided in `deploy/`.
+Stop the API and executor before restoring. Restore validates the archive,
+replaces the MongoDB collections from the snapshot, saves the previous database
+as `pre-restore-*.json` in `BACKUP_DIR`, and keeps the previous uploads as
+`uploads.pre-restore`. A daily systemd timer is provided in `deploy/`.
 Super Admins can also create and download archives from `/api/v1/admin/backups`.
 Keep a copy off the server; a backup on the same disk does not survive disk loss.
 
@@ -303,7 +312,7 @@ cd frontend
 npm run build
 ```
 
-At the last verification on this machine: **30 backend tests passed** and the
+At the last verification on this machine: **32 backend tests passed** and the
 frontend production build succeeded without errors or warnings. The suite
 includes clean-install, production-configuration, upload-signature, backup,
 webhook-signing, session-revocation, and Docker-command tests. Monaco is bundled
@@ -324,12 +333,14 @@ self-contained and makes no external CDN requests.
 
 ## Database status
 
-The current data-access layer uses **SQLite** (`backend/app/database/db.py`) with
-parameterized queries. `DATABASE_URL` exists in configuration but is reserved for
-the planned PostgreSQL migration and is **not consumed yet**. For production,
-persist the SQLite file on durable storage and back it up, or complete the
-PostgreSQL migration before claiming PostgreSQL support. See the deployment guide
-for details.
+The data-access layer uses **MongoDB** through PyMongo
+(`backend/app/database/db.py`). Configure `MONGODB_URI` and `MONGODB_DB` in
+`backend/.env`; `backend/.env.example` shows both Atlas (`mongodb+srv://...`)
+and self-hosted (`mongodb://...`) URI examples. Collections, indexes, and numeric
+`id` counters are initialized automatically at startup, and production refuses
+to start when `MONGODB_URI` or `MONGODB_DB` is missing or malformed. The
+automated test suite uses an in-process mongomock database (`USE_MONGOMOCK=1`),
+so no MongoDB server is needed to run the tests.
 
 ## Documentation
 

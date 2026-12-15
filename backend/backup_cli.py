@@ -9,9 +9,9 @@ Examples (run from ``backend/``):
     python backup_cli.py prune --days 30
     python backup_cli.py restore backups/vemu-backup-20260101-020000.zip --force
 
-Restoring replaces the live database and uploads. Stop the API and executor
-first (``py run.py --stop`` from the project root) and keep the pre-restore
-database copy until the restored instance has been verified.
+Restoring replaces the live MongoDB collections and uploads. Stop the API and
+executor first (``py run.py --stop`` from the project root) and keep the
+pre-restore database snapshot until the restored instance has been verified.
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         "--backup-dir",
         help="Directory for backup archives (default: BACKUP_DIR or backend/backups).",
     )
-    parser.add_argument("--database", help="Override the SQLite database path.")
+    parser.add_argument("--database", help="Override the MongoDB database name.")
     parser.add_argument("--uploads", help="Override the uploads directory.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -65,19 +65,19 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument(
         "--force",
         action="store_true",
-        help="Replace the existing database and uploads (stop the services first).",
+        help="Replace the existing MongoDB data and uploads (stop the services first).",
     )
 
     args = parser.parse_args(argv)
     backup_dir = _path(args.backup_dir) if args.backup_dir else None
-    database = _path(args.database) if args.database else None
+    database_name = args.database or None
     uploads = _path(args.uploads) if args.uploads else None
 
     try:
         if args.command == "create":
             archive = create_backup(
                 backup_dir=backup_dir,
-                database_path=database,
+                database_name=database_name,
                 upload_dir=uploads,
             )
             _print({"created": str(archive), "size_bytes": archive.stat().st_size})
@@ -100,8 +100,9 @@ def main(argv: list[str] | None = None) -> int:
             _print(
                 restore_backup(
                     archive=archive,
-                    database_path=database,
+                    database_name=database_name,
                     upload_dir=uploads,
+                    backup_dir=backup_dir,
                     force=args.force,
                 )
             )

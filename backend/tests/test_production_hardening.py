@@ -2,29 +2,29 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import os
+import uuid
 import zipfile
 from pathlib import Path
 
 import pytest
 
+# Backup tests run against an in-process mongomock database, like the main suite.
+os.environ.setdefault("USE_MONGOMOCK", "1")
+
+
+def _unique_db(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
 
 def test_backup_create_verify_and_restore(tmp_path: Path):
-    from app.services.backup import (
-        BackupError,
-        create_backup,
-        restore_backup,
-        verify_backup,
-    )
+    from app.database.db import get_database
+    from app.services.backup import BackupError, create_backup, restore_backup, verify_backup
 
-    source_db = tmp_path / "live.db"
-    conn = sqlite3.connect(source_db)
-    try:
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
-        conn.execute("INSERT INTO items (name) VALUES ('saved')")
-        conn.commit()
-    finally:
-        conn.close()
+    source_name = _unique_db("vemu_backup_source")
+    source_db = get_database(source_name)
+    source_db["items"].insert_one({"id": 1, "name": "saved"})
+    source_db["items"].insert_one({"id": 2, "name": "second"})
 
     uploads = tmp_path / "uploads"
     (uploads / "images").mkdir(parents=True)
@@ -35,63 +35,75 @@ def test_backup_create_verify_and_restore(tmp_path: Path):
     backup_dir = tmp_path / "backups"
     archive = create_backup(
         backup_dir=backup_dir,
-        database_path=source_db,
+        database_name=source_name,
         upload_dir=uploads,
         retention_days=0,
     )
     manifest = verify_backup(archive)
     assert manifest["database"]["size"] > 0
+    assert manifest["database"]["documents"] == 2
+    assert manifest["database"]["collections"]["items"] == 2
     assert manifest["uploads"]["files"] == 2
 
-    restored_db = tmp_path / "restored" / "live.db"
+    restored_name = _unique_db("vemu_backup_restored")
     restored_uploads = tmp_path / "restored" / "uploads"
     result = restore_backup(
         archive=archive,
-        database_path=restored_db,
+        database_name=restored_name,
         upload_dir=restored_uploads,
+        backup_dir=tmp_path / "restore-snapshots",
     )
     assert result["restored"] is True
-    restored_conn = sqlite3.connect(restored_db)
-    try:
-        assert restored_conn.execute("SELECT name FROM items").fetchone()[0] == "saved"
-    finally:
-        restored_conn.close()
+    assert result["database"] == restored_name
+    restored_db = get_database(restored_name)
+    restored_items = list(restored_db["items"].find({}, {"_id": 0}).sort("id", 1))
+    assert restored_items == [
+        {"id": 1, "name": "saved"},
+        {"id": 2, "name": "second"},
+    ]
     assert (restored_uploads / "images" / "logo.png").is_file()
     assert (restored_uploads / "documents" / "syllabus.pdf").is_file()
 
+    # Replacing an existing database without force is refused and keeps the
+    # current data untouched.
+    with pytest.raises(BackupError, match="already exist"):
+        restore_backup(
+            archive=archive,
+            database_name=restored_name,
+            upload_dir=restored_uploads,
+            backup_dir=tmp_path / "restore-snapshots",
+        )
+
 
 def test_backup_rejects_tampered_database_and_traversal(tmp_path: Path):
+    from app.database.db import get_database
     from app.services.backup import BackupError, create_backup, verify_backup
 
-    source_db = tmp_path / "live.db"
-    conn = sqlite3.connect(source_db)
-    try:
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
-        conn.commit()
-    finally:
-        conn.close()
+    source_name = _unique_db("vemu_backup_tamper")
+    source_db = get_database(source_name)
+    source_db["items"].insert_one({"id": 1})
     archive = create_backup(
         backup_dir=tmp_path / "backups",
-        database_path=source_db,
+        database_name=source_name,
         upload_dir=tmp_path / "missing-uploads",
         retention_days=0,
     )
 
     with zipfile.ZipFile(archive) as bundle:
         manifest = bundle.read("manifest.json")
-        database = bundle.read("database.sqlite")
+        database = bundle.read("database.json")
 
     tampered = tmp_path / "tampered.zip"
     with zipfile.ZipFile(tampered, "w") as bundle:
         bundle.writestr("manifest.json", manifest)
-        bundle.writestr("database.sqlite", database + b"changed")
+        bundle.writestr("database.json", database + b"changed")
     with pytest.raises(BackupError, match="checksum"):
         verify_backup(tampered)
 
     traversal = tmp_path / "traversal.zip"
     with zipfile.ZipFile(traversal, "w") as bundle:
         bundle.writestr("manifest.json", manifest)
-        bundle.writestr("database.sqlite", database)
+        bundle.writestr("database.json", database)
         bundle.writestr("uploads/../../escape.txt", b"x")
     with pytest.raises(BackupError, match="unsafe"):
         verify_backup(traversal)
@@ -205,9 +217,15 @@ def test_backup_rejects_duplicate_entries(tmp_path: Path):
 
     manifest = json.dumps(
         {
-            "format": 1,
+            "format": 2,
             "created_at": "2026-01-01T00:00:00+00:00",
-            "database": {"name": "database.sqlite", "size": 3, "sha256": ""},
+            "database": {
+                "name": "database.json",
+                "size": 3,
+                "sha256": "",
+                "collections": {},
+                "documents": 0,
+            },
             "uploads": {"included": False, "files": 0, "bytes": 0},
         }
     )
@@ -217,8 +235,8 @@ def test_backup_rejects_duplicate_entries(tmp_path: Path):
         warnings.simplefilter("ignore", UserWarning)
         with zipfile.ZipFile(duplicate, "w") as bundle:
             bundle.writestr("manifest.json", manifest)
-            bundle.writestr("database.sqlite", b"one")
-            bundle.writestr("database.sqlite", b"two")
+            bundle.writestr("database.json", b"one")
+            bundle.writestr("database.json", b"two")
     with pytest.raises(BackupError, match="duplicate"):
         verify_backup(duplicate)
 
@@ -229,36 +247,36 @@ def test_backup_rejects_malformed_manifest_metadata(tmp_path: Path):
     for index, uploads in enumerate(("not-a-dict", None)):
         manifest = json.dumps(
             {
-                "format": 1,
+                "format": 2,
                 "created_at": "2026-01-01T00:00:00+00:00",
-                "database": {"name": "database.sqlite", "size": 3, "sha256": ""},
+                "database": {
+                    "name": "database.json",
+                    "size": 3,
+                    "sha256": "",
+                    "collections": {},
+                    "documents": 0,
+                },
                 "uploads": uploads,
             }
         )
         archive = tmp_path / f"malformed-{index}.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.writestr("manifest.json", manifest)
-            bundle.writestr("database.sqlite", b"one")
+            bundle.writestr("database.json", b"one")
         with pytest.raises(BackupError, match="upload metadata"):
             verify_backup(archive)
 
 
 def test_restore_replaces_uploads_with_the_snapshot(tmp_path: Path):
-    import sqlite3
-
+    from app.database.db import get_database
     from app.services.backup import create_backup, restore_backup
 
-    source_db = tmp_path / "live.db"
-    conn = sqlite3.connect(source_db)
-    try:
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
-        conn.commit()
-    finally:
-        conn.close()
+    source_name = _unique_db("vemu_backup_uploads")
+    get_database(source_name)["items"].insert_one({"id": 1})
 
     archive = create_backup(
         backup_dir=tmp_path / "backups",
-        database_path=source_db,
+        database_name=source_name,
         upload_dir=tmp_path / "no-uploads",
         retention_days=0,
     )
@@ -270,8 +288,9 @@ def test_restore_replaces_uploads_with_the_snapshot(tmp_path: Path):
 
     restore_backup(
         archive=archive,
-        database_path=tmp_path / "restored.db",
+        database_name=_unique_db("vemu_backup_uploads_target"),
         upload_dir=target_uploads,
+        backup_dir=tmp_path / "restore-snapshots",
         force=True,
     )
     assert target_uploads.is_dir()

@@ -1,16 +1,16 @@
 """MCQ and Combined Placement Examination APIs with configurable question counts & backend grading."""
 from __future__ import annotations
 
-import json
 import random
+from collections import defaultdict
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core.auth import require_roles
 from app.core.uploads import read_upload_validated
-from app.database.db import db_session, log_audit, row_to_dict, rows_to_dicts, utc_now
+from app.database.db import db_session, log_audit, utc_now
 
 router = APIRouter(prefix="/examinations", tags=["MCQ & Combined Examinations"])
 
@@ -64,19 +64,22 @@ class SaveAnswerRequest(BaseModel):
 
 @router.get("/categories")
 def list_question_categories():
-    with db_session() as conn:
-        cats = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT qc.id, qc.name, qc.group_name, COUNT(q.id) AS question_count
-                FROM question_categories qc
-                LEFT JOIN questions q ON q.category_id = qc.id
-                GROUP BY qc.id
-                ORDER BY qc.id ASC
-                """
-            ).fetchall()
-        )
-    return {"categories": cats}
+    with db_session() as db:
+        cats = db.find("question_categories", sort=[("id", 1)])
+        question_rows = db.find("questions", projection={"category_id": 1})
+    counts: dict[int, int] = defaultdict(int)
+    for row in question_rows:
+        counts[row["category_id"]] += 1
+    rows = [
+        {
+            "id": cat["id"],
+            "name": cat["name"],
+            "group_name": cat["group_name"],
+            "question_count": counts.get(cat["id"], 0),
+        }
+        for cat in cats
+    ]
+    return {"categories": rows}
 
 
 @router.get("/questions")
@@ -85,22 +88,31 @@ def list_questions(
     difficulty: Optional[str] = None,
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        sql = """
-            SELECT q.*, qc.name AS category_name
-            FROM questions q
-            JOIN question_categories qc ON qc.id = q.category_id
-            WHERE 1=1
-        """
-        params: list = []
+    with db_session() as db:
+        filters: dict = {}
         if category_id is not None:
-            sql += " AND q.category_id = ?"
-            params.append(category_id)
+            filters["category_id"] = category_id
         if difficulty:
-            sql += " AND q.difficulty = ?"
-            params.append(difficulty.upper())
-        sql += " ORDER BY q.id DESC"
-        rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+            filters["difficulty"] = difficulty.upper()
+        questions = db.find("questions", filters, sort=[("id", -1)])
+        category_ids = list({q["category_id"] for q in questions})
+        categories = (
+            db.find(
+                "question_categories",
+                {"id": {"$in": category_ids}},
+                projection={"id": 1, "name": 1},
+            )
+            if category_ids
+            else []
+        )
+    category_names = {c["id"]: c["name"] for c in categories}
+    rows = []
+    for q in questions:
+        if q["category_id"] not in category_names:
+            continue
+        row = dict(q)
+        row["category_name"] = category_names[q["category_id"]]
+        rows.append(row)
     return {"questions": rows}
 
 
@@ -109,30 +121,26 @@ def create_question(
     payload: QuestionCreate,
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO questions
-              (category_id, statement, option_a, option_b, option_c, option_d, correct_option, explanation, difficulty, marks, negative_marks, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.category_id,
-                payload.statement,
-                payload.option_a,
-                payload.option_b,
-                payload.option_c,
-                payload.option_d,
-                payload.correct_option,
-                payload.explanation,
-                payload.difficulty,
-                payload.marks,
-                payload.negative_marks,
-                user["id"],
-            ),
+    with db_session() as db:
+        qid = db.insert(
+            "questions",
+            {
+                "category_id": payload.category_id,
+                "statement": payload.statement,
+                "option_a": payload.option_a,
+                "option_b": payload.option_b,
+                "option_c": payload.option_c,
+                "option_d": payload.option_d,
+                "correct_option": payload.correct_option,
+                "explanation": payload.explanation,
+                "difficulty": payload.difficulty,
+                "marks": payload.marks,
+                "negative_marks": payload.negative_marks,
+                "created_by": user["id"],
+                "created_at": utc_now(),
+            },
         )
-        qid = cur.lastrowid
-        log_audit(conn, user["id"], user["role"], "CREATE_QUESTION", "question", str(qid))
+        log_audit(db, user["id"], user["role"], "CREATE_QUESTION", "question", str(qid))
     return {"id": qid, "message": "MCQ question added to question bank."}
 
 
@@ -142,32 +150,29 @@ def update_question(
     payload: QuestionCreate,
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            UPDATE questions
-            SET category_id = ?, statement = ?, option_a = ?, option_b = ?, option_c = ?, option_d = ?,
-                correct_option = ?, explanation = ?, difficulty = ?, marks = ?, negative_marks = ?
-            WHERE id = ?
-            """,
-            (
-                payload.category_id,
-                payload.statement,
-                payload.option_a,
-                payload.option_b,
-                payload.option_c,
-                payload.option_d,
-                payload.correct_option,
-                payload.explanation,
-                payload.difficulty,
-                payload.marks,
-                payload.negative_marks,
-                question_id,
-            ),
+    with db_session() as db:
+        matched = db.update_one(
+            "questions",
+            {"id": question_id},
+            {
+                "$set": {
+                    "category_id": payload.category_id,
+                    "statement": payload.statement,
+                    "option_a": payload.option_a,
+                    "option_b": payload.option_b,
+                    "option_c": payload.option_c,
+                    "option_d": payload.option_d,
+                    "correct_option": payload.correct_option,
+                    "explanation": payload.explanation,
+                    "difficulty": payload.difficulty,
+                    "marks": payload.marks,
+                    "negative_marks": payload.negative_marks,
+                }
+            },
         )
-        if cur.rowcount == 0:
+        if matched == 0:
             raise HTTPException(status_code=404, detail="Question not found.")
-        log_audit(conn, user["id"], user["role"], "UPDATE_QUESTION", "question", str(question_id))
+        log_audit(db, user["id"], user["role"], "UPDATE_QUESTION", "question", str(question_id))
     return {"id": question_id, "updated": True}
 
 
@@ -176,17 +181,17 @@ def delete_question(
     question_id: int,
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        used = conn.execute("SELECT COUNT(*) FROM exam_questions WHERE question_id = ?", (question_id,)).fetchone()[0]
+    with db_session() as db:
+        used = db.count("exam_questions", {"question_id": question_id})
         if used:
             raise HTTPException(
                 status_code=409,
                 detail="This question is attached to an examination. Remove it from the exam before deleting.",
             )
-        cur = conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
-        if cur.rowcount == 0:
+        deleted = db.delete_one("questions", {"id": question_id})
+        if deleted == 0:
             raise HTTPException(status_code=404, detail="Question not found.")
-        log_audit(conn, user["id"], user["role"], "DELETE_QUESTION", "question", str(question_id))
+        log_audit(db, user["id"], user["role"], "DELETE_QUESTION", "question", str(question_id))
     return {"deleted": True}
 
 
@@ -201,29 +206,29 @@ def create_exam(
             detail=f"MCQ exam question count must be one of {sorted(ALLOWED_STANDARD_MCQ_COUNTS)}.",
         )
 
-    with db_session() as conn:
+    with db_session() as db:
         selected_qids: list[int] = []
         coding_pids: list[int] = list(payload.coding_problem_ids)
         effective_q_count = payload.question_count
 
         if payload.question_paper_id is not None:
-            qp = row_to_dict(conn.execute("SELECT * FROM question_papers WHERE id = ? AND is_approved = 1", (payload.question_paper_id,)).fetchone())
+            qp = db.find_one("question_papers", {"id": payload.question_paper_id, "is_approved": 1})
             if not qp:
                 raise HTTPException(status_code=404, detail="Approved HOD Question Paper not found.")
-            selected_qids = json.loads(qp["question_ids_json"])
-            qp_coding = json.loads(qp["coding_problem_ids_json"])
+            selected_qids = list(qp.get("question_ids_json") or [])
+            qp_coding = list(qp.get("coding_problem_ids_json") or [])
             if qp_coding:
                 coding_pids = qp_coding
             effective_q_count = len(selected_qids)
         elif payload.exam_mode in ("MCQ", "COMBINED") and payload.question_count > 0:
             if payload.category_ids:
-                placeholders = ",".join("?" for _ in payload.category_ids)
-                pool = conn.execute(
-                    f"SELECT id FROM questions WHERE category_id IN ({placeholders})",
-                    payload.category_ids,
-                ).fetchall()
+                pool = db.find(
+                    "questions",
+                    {"category_id": {"$in": payload.category_ids}},
+                    projection={"id": 1},
+                )
             else:
-                pool = conn.execute("SELECT id FROM questions").fetchall()
+                pool = db.find("questions", projection={"id": 1})
             pool_ids = [r["id"] for r in pool]
             if len(pool_ids) < payload.question_count:
                 raise HTTPException(
@@ -235,56 +240,58 @@ def create_exam(
         if payload.exam_mode in ("CODING", "COMBINED") and not coding_pids:
             raise HTTPException(status_code=400, detail="At least one coding problem is required for CODING or COMBINED exams.")
 
-        cur = conn.execute(
-            """
-            INSERT INTO exams
-              (title, description, exam_mode, question_count, duration_minutes, total_marks, negative_marking_enabled,
-               passing_percentage, start_time, end_time, academic_year_id, semester_id, max_attempts,
-               randomize_questions, randomize_options, show_solutions_after_submit, sections_config_json, is_published, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.title,
-                payload.description,
-                payload.exam_mode,
-                effective_q_count,
-                payload.duration_minutes,
-                payload.total_marks,
-                int(payload.negative_marking_enabled),
-                payload.passing_percentage,
-                payload.start_time,
-                payload.end_time,
-                payload.academic_year_id,
-                payload.semester_id,
-                payload.max_attempts,
-                int(payload.randomize_questions),
-                int(payload.randomize_options),
-                int(payload.show_solutions_after_submit),
-                json.dumps(payload.sections_config),
-                int(payload.publish_immediately),
-                user["id"],
-            ),
+        exam_id = db.insert(
+            "exams",
+            {
+                "title": payload.title,
+                "description": payload.description,
+                "exam_mode": payload.exam_mode,
+                "question_count": effective_q_count,
+                "duration_minutes": payload.duration_minutes,
+                "total_marks": payload.total_marks,
+                "negative_marking_enabled": int(payload.negative_marking_enabled),
+                "passing_percentage": payload.passing_percentage,
+                "start_time": payload.start_time,
+                "end_time": payload.end_time,
+                "academic_year_id": payload.academic_year_id,
+                "semester_id": payload.semester_id,
+                "max_attempts": payload.max_attempts,
+                "randomize_questions": int(payload.randomize_questions),
+                "randomize_options": int(payload.randomize_options),
+                "show_solutions_after_submit": int(payload.show_solutions_after_submit),
+                "sections_config_json": list(payload.sections_config),
+                "is_published": int(payload.publish_immediately),
+                "created_by": user["id"],
+                "created_at": utc_now(),
+            },
         )
-        exam_id = cur.lastrowid
 
         for idx, qid in enumerate(selected_qids):
-            conn.execute(
-                "INSERT INTO exam_questions (exam_id, question_id, section_name, order_index) VALUES (?, ?, ?, ?)",
-                (exam_id, qid, "SECTION A – MCQ", idx),
+            db.insert(
+                "exam_questions",
+                {
+                    "exam_id": exam_id,
+                    "question_id": qid,
+                    "section_name": "SECTION A – MCQ",
+                    "order_index": idx,
+                },
             )
         for idx, pid in enumerate(coding_pids):
-            conn.execute(
-                "INSERT INTO exam_coding_problems (exam_id, problem_id, section_name, order_index) VALUES (?, ?, ?, ?)",
-                (exam_id, pid, "SECTION C – CODING", idx),
+            db.insert(
+                "exam_coding_problems",
+                {
+                    "exam_id": exam_id,
+                    "problem_id": pid,
+                    "section_name": "SECTION C – CODING",
+                    "order_index": idx,
+                },
             )
 
         for sid in payload.assigned_student_ids:
-            conn.execute(
-                "INSERT OR IGNORE INTO exam_assignments (exam_id, student_id) VALUES (?, ?)",
-                (exam_id, sid),
-            )
+            if not db.exists("exam_assignments", {"exam_id": exam_id, "student_id": sid}):
+                db.insert("exam_assignments", {"exam_id": exam_id, "student_id": sid})
 
-        log_audit(conn, user["id"], user["role"], "CREATE_EXAM", "exam", str(exam_id), {"mode": payload.exam_mode, "questions": len(selected_qids), "assigned_students": len(payload.assigned_student_ids)})
+        log_audit(db, user["id"], user["role"], "CREATE_EXAM", "exam", str(exam_id), {"mode": payload.exam_mode, "questions": len(selected_qids), "assigned_students": len(payload.assigned_student_ids)})
     return {"id": exam_id, "assigned_questions": len(selected_qids), "assigned_coding_problems": len(coding_pids), "is_published": payload.publish_immediately}
 
 
@@ -293,45 +300,54 @@ def publish_exam(
     exam_id: int,
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        exam = row_to_dict(conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone())
+    with db_session() as db:
+        exam = db.find_one("exams", {"id": exam_id})
         if not exam:
             raise HTTPException(status_code=404, detail="Exam not found.")
-        q_assigned = conn.execute("SELECT COUNT(*) FROM exam_questions WHERE exam_id = ?", (exam_id,)).fetchone()[0]
+        q_assigned = db.count("exam_questions", {"exam_id": exam_id})
         if exam["exam_mode"] in ("MCQ", "COMBINED") and q_assigned < exam["question_count"]:
             raise HTTPException(
                 status_code=400,
                 detail=f"Cannot publish exam: only {q_assigned} of {exam['question_count']} required questions are assigned.",
             )
-        conn.execute("UPDATE exams SET is_published = 1 WHERE id = ?", (exam_id,))
-        log_audit(conn, user["id"], user["role"], "PUBLISH_EXAM", "exam", str(exam_id))
+        db.update_one("exams", {"id": exam_id}, {"$set": {"is_published": 1}})
+        log_audit(db, user["id"], user["role"], "PUBLISH_EXAM", "exam", str(exam_id))
     return {"id": exam_id, "is_published": True}
 
 
 @router.get("/exams")
 def list_exams(user: dict = Depends(require_roles("STUDENT", "FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN"))):
-    with db_session() as conn:
+    with db_session() as db:
         if user["role"] == "STUDENT":
             stu = user.get("student_profile")
             stu_id = stu["id"] if stu else -1
-            exams = rows_to_dicts(
-                conn.execute(
-                    """
-                    SELECT e.* FROM exams e
-                    WHERE e.is_published = 1
-                      AND (
-                        NOT EXISTS (SELECT 1 FROM exam_assignments ea WHERE ea.exam_id = e.id)
-                        OR EXISTS (SELECT 1 FROM exam_assignments ea WHERE ea.exam_id = e.id AND ea.student_id = ?)
-                      )
-                    ORDER BY e.created_at DESC
-                    """,
-                    (stu_id,),
-                ).fetchall()
+            published = db.find(
+                "exams",
+                {"is_published": 1},
+                sort=[("created_at", -1), ("id", -1)],
             )
+            exam_ids = [e["id"] for e in published]
+            assignments = (
+                db.find(
+                    "exam_assignments",
+                    {"exam_id": {"$in": exam_ids}},
+                    projection={"exam_id": 1, "student_id": 1},
+                )
+                if exam_ids
+                else []
+            )
+            assigned_by_exam: dict[int, set[int]] = defaultdict(set)
+            for row in assignments:
+                assigned_by_exam[row["exam_id"]].add(row["student_id"])
+            exams = [
+                e
+                for e in published
+                if not assigned_by_exam.get(e["id"]) or stu_id in assigned_by_exam[e["id"]]
+            ]
         else:
-            exams = rows_to_dicts(conn.execute("SELECT * FROM exams ORDER BY created_at DESC").fetchall())
+            exams = db.find("exams", sort=[("created_at", -1), ("id", -1)])
     for e in exams:
-        e["sections_config"] = json.loads(e.pop("sections_config_json", "[]"))
+        e["sections_config"] = e.pop("sections_config_json", [])
     return {"exams": exams}
 
 
@@ -340,76 +356,152 @@ def start_exam_attempt(exam_id: int, user: dict = Depends(require_roles("STUDENT
     stu = user.get("student_profile")
     if not stu:
         raise HTTPException(status_code=404, detail="Student profile not found.")
-    with db_session() as conn:
-        exam = row_to_dict(conn.execute("SELECT * FROM exams WHERE id = ? AND is_published = 1", (exam_id,)).fetchone())
+    with db_session() as db:
+        exam = db.find_one("exams", {"id": exam_id, "is_published": 1})
         if not exam:
             raise HTTPException(status_code=404, detail="Published exam not found.")
-        total_assigned = conn.execute("SELECT COUNT(*) FROM exam_assignments WHERE exam_id = ?", (exam_id,)).fetchone()[0]
+        total_assigned = db.count("exam_assignments", {"exam_id": exam_id})
         if total_assigned > 0:
-            is_assigned = conn.execute(
-                "SELECT 1 FROM exam_assignments WHERE exam_id = ? AND student_id = ?",
-                (exam_id, stu["id"]),
-            ).fetchone()
+            is_assigned = db.exists(
+                "exam_assignments",
+                {"exam_id": exam_id, "student_id": stu["id"]},
+            )
             if not is_assigned:
                 raise HTTPException(status_code=403, detail="This examination is not assigned to your student login.")
 
-        prior = conn.execute(
-            "SELECT COUNT(*) FROM exam_attempts WHERE exam_id = ? AND student_id = ?",
-            (exam_id, stu["id"]),
-        ).fetchone()[0]
+        prior = db.count(
+            "exam_attempts",
+            {"exam_id": exam_id, "student_id": stu["id"]},
+        )
         if prior >= exam["max_attempts"]:
             raise HTTPException(status_code=403, detail="Maximum attempts reached for this examination.")
 
-        cur = conn.execute(
-            """
-            INSERT INTO exam_attempts (exam_id, student_id, attempt_number, status, started_at, max_score)
-            VALUES (?, ?, ?, 'IN_PROGRESS', ?, ?)
-            """,
-            (exam_id, stu["id"], prior + 1, utc_now(), exam["total_marks"]),
+        attempt_id = db.insert(
+            "exam_attempts",
+            {
+                "exam_id": exam_id,
+                "student_id": stu["id"],
+                "attempt_number": prior + 1,
+                "status": "IN_PROGRESS",
+                "started_at": utc_now(),
+                "submitted_at": None,
+                "time_taken_seconds": 0,
+                "mcq_score": 0.0,
+                "coding_score": 0.0,
+                "total_score": 0.0,
+                "max_score": exam["total_marks"],
+                "percentage": 0.0,
+                "passed": 0,
+                "summary_json": {},
+            },
         )
-        attempt_id = cur.lastrowid
 
         # Never expose correct_option or explanation while exam is in progress
-        qs = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT q.id, q.statement, q.option_a, q.option_b, q.option_c, q.option_d,
-                       q.difficulty, q.marks, eq.section_name, qc.name AS category_name
-                FROM exam_questions eq
-                JOIN questions q ON q.id = eq.question_id
-                JOIN question_categories qc ON qc.id = q.category_id
-                WHERE eq.exam_id = ?
-                ORDER BY eq.order_index ASC
-                """,
-                (exam_id,),
-            ).fetchall()
+        exam_questions = db.find(
+            "exam_questions",
+            {"exam_id": exam_id},
+            sort=[("order_index", 1)],
         )
+        qids = [row["question_id"] for row in exam_questions]
+        questions = (
+            db.find(
+                "questions",
+                {"id": {"$in": qids}},
+                projection={
+                    "id": 1,
+                    "category_id": 1,
+                    "statement": 1,
+                    "option_a": 1,
+                    "option_b": 1,
+                    "option_c": 1,
+                    "option_d": 1,
+                    "difficulty": 1,
+                    "marks": 1,
+                },
+            )
+            if qids
+            else []
+        )
+        question_map = {q["id"]: q for q in questions}
+        category_ids = list({q["category_id"] for q in questions})
+        categories = (
+            db.find(
+                "question_categories",
+                {"id": {"$in": category_ids}},
+                projection={"id": 1, "name": 1},
+            )
+            if category_ids
+            else []
+        )
+        category_map = {c["id"]: c["name"] for c in categories}
+        qs = []
+        for link in exam_questions:
+            q = question_map.get(link["question_id"])
+            if not q or q["category_id"] not in category_map:
+                continue
+            qs.append(
+                {
+                    "id": q["id"],
+                    "statement": q["statement"],
+                    "option_a": q["option_a"],
+                    "option_b": q["option_b"],
+                    "option_c": q["option_c"],
+                    "option_d": q["option_d"],
+                    "difficulty": q["difficulty"],
+                    "marks": q["marks"],
+                    "section_name": link.get("section_name"),
+                    "category_name": category_map[q["category_id"]],
+                }
+            )
         if exam["randomize_questions"]:
             random.shuffle(qs)
 
-        coding_probs = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT cp.id, cp.title, cp.slug, cp.category, cp.difficulty, cp.description,
-                       cp.input_format, cp.output_format, cp.constraints, cp.allowed_languages_json,
-                       cp.time_limit_seconds, cp.memory_limit_mb, cp.total_marks, cp.starter_code_json
-                FROM exam_coding_problems ecp
-                JOIN coding_problems cp ON cp.id = ecp.problem_id
-                WHERE ecp.exam_id = ?
-                ORDER BY ecp.order_index ASC
-                """,
-                (exam_id,),
-            ).fetchall()
+        exam_coding = db.find(
+            "exam_coding_problems",
+            {"exam_id": exam_id},
+            sort=[("order_index", 1)],
         )
-        for cp in coding_probs:
-            cp["allowed_languages"] = json.loads(cp.pop("allowed_languages_json", '["c","python","java"]'))
-            cp["starter_code"] = json.loads(cp.pop("starter_code_json", "{}"))
-            cp["sample_test_cases"] = rows_to_dicts(
-                conn.execute(
-                    "SELECT id, input_data, expected_output, marks FROM coding_test_cases WHERE problem_id = ? AND is_sample = 1 ORDER BY order_index ASC",
-                    (cp["id"],),
-                ).fetchall()
+        problem_ids = [row["problem_id"] for row in exam_coding]
+        problems = (
+            db.find(
+                "coding_problems",
+                {"id": {"$in": problem_ids}},
+                projection={
+                    "id": 1,
+                    "title": 1,
+                    "slug": 1,
+                    "category": 1,
+                    "difficulty": 1,
+                    "description": 1,
+                    "input_format": 1,
+                    "output_format": 1,
+                    "constraints": 1,
+                    "allowed_languages_json": 1,
+                    "time_limit_seconds": 1,
+                    "memory_limit_mb": 1,
+                    "total_marks": 1,
+                    "starter_code_json": 1,
+                },
             )
+            if problem_ids
+            else []
+        )
+        problem_map = {p["id"]: p for p in problems}
+        coding_probs = []
+        for link in exam_coding:
+            source = problem_map.get(link["problem_id"])
+            if not source:
+                continue
+            cp = dict(source)
+            cp["allowed_languages"] = cp.pop("allowed_languages_json", ["c", "python", "java"])
+            cp["starter_code"] = cp.pop("starter_code_json", {})
+            cp["sample_test_cases"] = db.find(
+                "coding_test_cases",
+                {"problem_id": cp["id"], "is_sample": 1},
+                projection={"id": 1, "input_data": 1, "expected_output": 1, "marks": 1},
+                sort=[("order_index", 1)],
+            )
+            coding_probs.append(cp)
 
     return {
         "attempt_id": attempt_id,
@@ -429,23 +521,40 @@ def start_exam_attempt(exam_id: int, user: dict = Depends(require_roles("STUDENT
 @router.post("/attempts/{attempt_id}/answer")
 def save_student_answer(attempt_id: int, payload: SaveAnswerRequest, user: dict = Depends(require_roles("STUDENT"))):
     stu = user.get("student_profile")
-    with db_session() as conn:
-        attempt = row_to_dict(
-            conn.execute("SELECT * FROM exam_attempts WHERE id = ? AND student_id = ?", (attempt_id, stu["id"])).fetchone()
-        )
+    with db_session() as db:
+        attempt = db.find_one("exam_attempts", {"id": attempt_id, "student_id": stu["id"]})
         if not attempt or attempt["status"] != "IN_PROGRESS":
             raise HTTPException(status_code=400, detail="Active exam attempt not found.")
-        conn.execute(
-            """
-            INSERT INTO student_answers (attempt_id, question_id, selected_option, is_marked_for_review, saved_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(attempt_id, question_id) DO UPDATE SET
-              selected_option = excluded.selected_option,
-              is_marked_for_review = excluded.is_marked_for_review,
-              saved_at = excluded.saved_at
-            """,
-            (attempt_id, payload.question_id, payload.selected_option, int(payload.is_marked_for_review), utc_now()),
+        existing = db.find_one(
+            "student_answers",
+            {"attempt_id": attempt_id, "question_id": payload.question_id},
+            projection={"id": 1},
         )
+        if existing:
+            db.update_one(
+                "student_answers",
+                {"id": existing["id"]},
+                {
+                    "$set": {
+                        "selected_option": payload.selected_option,
+                        "is_marked_for_review": int(payload.is_marked_for_review),
+                        "saved_at": utc_now(),
+                    }
+                },
+            )
+        else:
+            db.insert(
+                "student_answers",
+                {
+                    "attempt_id": attempt_id,
+                    "question_id": payload.question_id,
+                    "selected_option": payload.selected_option,
+                    "is_marked_for_review": int(payload.is_marked_for_review),
+                    "is_correct": None,
+                    "marks_awarded": 0.0,
+                    "saved_at": utc_now(),
+                },
+            )
     return {"saved": True, "question_id": payload.question_id}
 
 
@@ -453,32 +562,58 @@ def save_student_answer(attempt_id: int, payload: SaveAnswerRequest, user: dict 
 def submit_exam_attempt(attempt_id: int, user: dict = Depends(require_roles("STUDENT"))):
     """Backend-only automatic evaluation of MCQ answers + aggregation of coding scores."""
     stu = user.get("student_profile")
-    with db_session() as conn:
-        attempt = row_to_dict(
-            conn.execute("SELECT * FROM exam_attempts WHERE id = ? AND student_id = ?", (attempt_id, stu["id"])).fetchone()
-        )
+    with db_session() as db:
+        attempt = db.find_one("exam_attempts", {"id": attempt_id, "student_id": stu["id"]})
         if not attempt:
             raise HTTPException(status_code=404, detail="Attempt not found.")
         if attempt["status"] == "EVALUATED":
             raise HTTPException(status_code=400, detail="Attempt already evaluated.")
 
-        exam = row_to_dict(conn.execute("SELECT * FROM exams WHERE id = ?", (attempt["exam_id"],)).fetchone())
-        exam_qs = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT q.id, q.correct_option, q.marks, q.negative_marks, q.explanation, qc.name AS category_name
-                FROM exam_questions eq
-                JOIN questions q ON q.id = eq.question_id
-                JOIN question_categories qc ON qc.id = q.category_id
-                WHERE eq.exam_id = ?
-                """,
-                (exam["id"],),
-            ).fetchall()
+        exam = db.find_one("exams", {"id": attempt["exam_id"]})
+        exam_questions = db.find("exam_questions", {"exam_id": exam["id"]})
+        qids = [row["question_id"] for row in exam_questions]
+        questions = (
+            db.find(
+                "questions",
+                {"id": {"$in": qids}},
+                projection={
+                    "id": 1,
+                    "category_id": 1,
+                    "correct_option": 1,
+                    "marks": 1,
+                    "negative_marks": 1,
+                    "explanation": 1,
+                },
+            )
+            if qids
+            else []
         )
-        ans_rows = conn.execute(
-            "SELECT question_id, selected_option FROM student_answers WHERE attempt_id = ?", (attempt_id,)
-        ).fetchall()
-        ans_map = {r["question_id"]: r["selected_option"] for r in ans_rows}
+        question_map = {q["id"]: q for q in questions}
+        category_ids = list({q["category_id"] for q in questions})
+        categories = (
+            db.find(
+                "question_categories",
+                {"id": {"$in": category_ids}},
+                projection={"id": 1, "name": 1},
+            )
+            if category_ids
+            else []
+        )
+        category_map = {c["id"]: c["name"] for c in categories}
+        exam_qs = []
+        for q in questions:
+            if q["category_id"] not in category_map:
+                continue
+            item = dict(q)
+            item["category_name"] = category_map[q["category_id"]]
+            exam_qs.append(item)
+
+        ans_rows = db.find(
+            "student_answers",
+            {"attempt_id": attempt_id},
+            projection={"question_id": 1, "selected_option": 1},
+        )
+        ans_map = {r["question_id"]: r.get("selected_option") for r in ans_rows}
 
         correct = 0
         incorrect = 0
@@ -505,9 +640,10 @@ def submit_exam_attempt(attempt_id: int, user: dict = Depends(require_roles("STU
                 mcq_score += q["marks"]
                 category_breakdown[cat]["correct"] += 1
                 category_breakdown[cat]["marks"] += q["marks"]
-                conn.execute(
-                    "UPDATE student_answers SET is_correct = 1, marks_awarded = ? WHERE attempt_id = ? AND question_id = ?",
-                    (q["marks"], attempt_id, q["id"]),
+                db.update_one(
+                    "student_answers",
+                    {"attempt_id": attempt_id, "question_id": q["id"]},
+                    {"$set": {"is_correct": 1, "marks_awarded": q["marks"]}},
                 )
             else:
                 incorrect += 1
@@ -515,32 +651,46 @@ def submit_exam_attempt(attempt_id: int, user: dict = Depends(require_roles("STU
                 negative_deducted += neg
                 mcq_score -= neg
                 category_breakdown[cat]["marks"] -= neg
-                conn.execute(
-                    "UPDATE student_answers SET is_correct = 0, marks_awarded = ? WHERE attempt_id = ? AND question_id = ?",
-                    (-neg, attempt_id, q["id"]),
+                db.update_one(
+                    "student_answers",
+                    {"attempt_id": attempt_id, "question_id": q["id"]},
+                    {"$set": {"is_correct": 0, "marks_awarded": -neg}},
                 )
 
         # Best coding submission per problem in this attempt
-        coding_rows = conn.execute(
-            """
-            SELECT problem_id, MAX(marks_obtained) AS best_marks
-            FROM coding_submissions
-            WHERE attempt_id = ? AND is_run_only = 0
-            GROUP BY problem_id
-            """,
-            (attempt_id,),
-        ).fetchall()
+        coding_submissions = db.find(
+            "coding_submissions",
+            {"attempt_id": attempt_id, "is_run_only": 0},
+            projection={"problem_id": 1, "marks_obtained": 1},
+        )
+        best_by_problem: dict[int, float] = {}
+        for sub in coding_submissions:
+            marks = float(sub.get("marks_obtained") or 0.0)
+            pid = sub["problem_id"]
+            if pid not in best_by_problem or marks > best_by_problem[pid]:
+                best_by_problem[pid] = marks
+        coding_rows = [
+            {"problem_id": pid, "best_marks": marks}
+            for pid, marks in best_by_problem.items()
+        ]
         coding_score = sum(float(r["best_marks"] or 0.0) for r in coding_rows)
-        coding_max_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(cp.total_marks), 0)
-            FROM exam_coding_problems ecp
-            JOIN coding_problems cp ON cp.id = ecp.problem_id
-            WHERE ecp.exam_id = ?
-            """,
-            (exam["id"],),
-        ).fetchone()[0]
-        max_score = round(mcq_max + float(coding_max_row or 0.0), 2) or float(exam["total_marks"])
+
+        exam_coding = db.find(
+            "exam_coding_problems",
+            {"exam_id": exam["id"]},
+            projection={"problem_id": 1},
+        )
+        coding_problem_ids = [row["problem_id"] for row in exam_coding]
+        coding_problems = (
+            db.find(
+                "coding_problems",
+                {"id": {"$in": coding_problem_ids}},
+                projection={"id": 1, "total_marks": 1},
+            )
+            if coding_problem_ids
+            else []
+        )
+        max_score = round(mcq_max + sum(float(p.get("total_marks") or 0.0) for p in coding_problems), 2) or float(exam["total_marks"])
         total_score = round(max(0.0, mcq_score) + coding_score, 2)
         percentage = round((total_score / max_score) * 100.0, 2) if max_score > 0 else 0.0
         passed = int(percentage >= float(exam["passing_percentage"]))
@@ -552,14 +702,22 @@ def submit_exam_attempt(attempt_id: int, user: dict = Depends(require_roles("STU
             "negative_marks_deducted": round(negative_deducted, 2),
             "category_breakdown": category_breakdown,
         }
-        conn.execute(
-            """
-            UPDATE exam_attempts
-            SET status = 'EVALUATED', submitted_at = ?, mcq_score = ?, coding_score = ?,
-                total_score = ?, max_score = ?, percentage = ?, passed = ?, summary_json = ?
-            WHERE id = ?
-            """,
-            (utc_now(), round(mcq_score, 2), round(coding_score, 2), total_score, max_score, percentage, passed, json.dumps(summary), attempt_id),
+        db.update_one(
+            "exam_attempts",
+            {"id": attempt_id},
+            {
+                "$set": {
+                    "status": "EVALUATED",
+                    "submitted_at": utc_now(),
+                    "mcq_score": round(mcq_score, 2),
+                    "coding_score": round(coding_score, 2),
+                    "total_score": total_score,
+                    "max_score": max_score,
+                    "percentage": percentage,
+                    "passed": passed,
+                    "summary_json": summary,
+                }
+            },
         )
 
     return {
@@ -577,21 +735,40 @@ def submit_exam_attempt(attempt_id: int, user: dict = Depends(require_roles("STU
 @router.get("/results/me")
 def get_my_exam_results(user: dict = Depends(require_roles("STUDENT"))):
     stu = user.get("student_profile")
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT ea.*, e.title AS exam_title, e.exam_mode, e.show_solutions_after_submit
-                FROM exam_attempts ea
-                JOIN exams e ON e.id = ea.exam_id
-                WHERE ea.student_id = ?
-                ORDER BY ea.started_at DESC
-                """,
-                (stu["id"],),
-            ).fetchall()
+    with db_session() as db:
+        attempts = db.find(
+            "exam_attempts",
+            {"student_id": stu["id"]},
+            sort=[("started_at", -1), ("id", -1)],
         )
+        exam_ids = list({a["exam_id"] for a in attempts})
+        exams = (
+            db.find(
+                "exams",
+                {"id": {"$in": exam_ids}},
+                projection={
+                    "id": 1,
+                    "title": 1,
+                    "exam_mode": 1,
+                    "show_solutions_after_submit": 1,
+                },
+            )
+            if exam_ids
+            else []
+        )
+    exam_map = {e["id"]: e for e in exams}
+    rows = []
+    for attempt in attempts:
+        exam = exam_map.get(attempt["exam_id"])
+        if not exam:
+            continue
+        row = dict(attempt)
+        row["exam_title"] = exam["title"]
+        row["exam_mode"] = exam["exam_mode"]
+        row["show_solutions_after_submit"] = exam["show_solutions_after_submit"]
+        rows.append(row)
     for r in rows:
-        r["summary"] = json.loads(r.pop("summary_json", "{}"))
+        r["summary"] = r.pop("summary_json", {})
     return {"results": rows}
 
 
@@ -612,17 +789,17 @@ def create_hod_question_paper(
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
     """Faculty or HOD prepares and approves an official Question Paper for scheduling."""
-    with db_session() as conn:
+    with db_session() as db:
         selected_qids: list[int] = []
         if payload.exam_mode in ("MCQ", "COMBINED") and payload.question_count > 0:
             if payload.category_ids:
-                placeholders = ",".join("?" for _ in payload.category_ids)
-                pool = conn.execute(
-                    f"SELECT id FROM questions WHERE category_id IN ({placeholders})",
-                    payload.category_ids,
-                ).fetchall()
+                pool = db.find(
+                    "questions",
+                    {"category_id": {"$in": payload.category_ids}},
+                    projection={"id": 1},
+                )
             else:
-                pool = conn.execute("SELECT id FROM questions").fetchall()
+                pool = db.find("questions", projection={"id": 1})
             pool_ids = [r["id"] for r in pool]
             if len(pool_ids) < payload.question_count:
                 raise HTTPException(
@@ -631,26 +808,23 @@ def create_hod_question_paper(
                 )
             selected_qids = random.sample(pool_ids, payload.question_count)
 
-        cur = conn.execute(
-            """
-            INSERT INTO question_papers
-              (title, subject_code, exam_mode, total_questions, total_marks, question_ids_json, coding_problem_ids_json, instructions, created_by, is_approved)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-            """,
-            (
-                payload.title.strip(),
-                payload.subject_code.strip(),
-                payload.exam_mode,
-                len(selected_qids),
-                payload.total_marks,
-                json.dumps(selected_qids),
-                json.dumps(payload.coding_problem_ids),
-                payload.instructions.strip(),
-                user["id"],
-            ),
+        qp_id = db.insert(
+            "question_papers",
+            {
+                "title": payload.title.strip(),
+                "subject_code": payload.subject_code.strip(),
+                "exam_mode": payload.exam_mode,
+                "total_questions": len(selected_qids),
+                "total_marks": payload.total_marks,
+                "question_ids_json": list(selected_qids),
+                "coding_problem_ids_json": list(payload.coding_problem_ids),
+                "instructions": payload.instructions.strip(),
+                "created_by": user["id"],
+                "is_approved": 1,
+                "created_at": utc_now(),
+            },
         )
-        qp_id = cur.lastrowid
-        log_audit(conn, user["id"], user["role"], "CREATE_QUESTION_PAPER", "question_paper", str(qp_id))
+        log_audit(db, user["id"], user["role"], "CREATE_QUESTION_PAPER", "question_paper", str(qp_id))
     return {"id": qp_id, "title": payload.title, "total_questions": len(selected_qids), "coding_problems": len(payload.coding_problem_ids)}
 
 
@@ -658,17 +832,49 @@ def create_hod_question_paper(
 def list_question_papers(
     user: dict = Depends(require_roles("FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT qp.id, qp.title, qp.subject_code, qp.exam_mode, qp.total_questions, qp.total_marks,
-                       qp.instructions, qp.is_approved, qp.created_at, u.full_name AS prepared_by
-                FROM question_papers qp
-                LEFT JOIN users u ON u.id = qp.created_by
-                ORDER BY qp.id DESC
-                """
-            ).fetchall()
+    with db_session() as db:
+        papers = db.find(
+            "question_papers",
+            projection={
+                "id": 1,
+                "title": 1,
+                "subject_code": 1,
+                "exam_mode": 1,
+                "total_questions": 1,
+                "total_marks": 1,
+                "instructions": 1,
+                "is_approved": 1,
+                "created_at": 1,
+                "created_by": 1,
+            },
+            sort=[("id", -1)],
+        )
+        creator_ids = list({p["created_by"] for p in papers if p.get("created_by") is not None})
+        users = (
+            db.find(
+                "users",
+                {"id": {"$in": creator_ids}},
+                projection={"id": 1, "full_name": 1},
+            )
+            if creator_ids
+            else []
+        )
+    names = {u["id"]: u["full_name"] for u in users}
+    rows = []
+    for paper in papers:
+        rows.append(
+            {
+                "id": paper["id"],
+                "title": paper["title"],
+                "subject_code": paper.get("subject_code"),
+                "exam_mode": paper["exam_mode"],
+                "total_questions": paper["total_questions"],
+                "total_marks": paper["total_marks"],
+                "instructions": paper.get("instructions"),
+                "is_approved": paper["is_approved"],
+                "created_at": paper["created_at"],
+                "prepared_by": names.get(paper.get("created_by")),
+            }
         )
     return {"question_papers": rows}
 
@@ -685,21 +891,21 @@ def log_proctoring_event(
     user: dict = Depends(require_roles("STUDENT")),
 ):
     stu = user.get("student_profile")
-    with db_session() as conn:
-        att = row_to_dict(
-            conn.execute("SELECT * FROM exam_attempts WHERE id = ? AND student_id = ?", (attempt_id, stu["id"])).fetchone()
-        )
+    with db_session() as db:
+        att = db.find_one("exam_attempts", {"id": attempt_id, "student_id": stu["id"]})
         if not att:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-        conn.execute(
-            "INSERT INTO proctoring_events (attempt_id, event_type, details) VALUES (?, ?, ?)",
-            (attempt_id, payload.event_type, payload.details),
+        db.insert(
+            "proctoring_events",
+            {
+                "attempt_id": attempt_id,
+                "event_type": payload.event_type,
+                "details": payload.details,
+                "created_at": utc_now(),
+            },
         )
-        count = conn.execute("SELECT COUNT(*) FROM proctoring_events WHERE attempt_id = ?", (attempt_id,)).fetchone()[0]
+        count = db.count("proctoring_events", {"attempt_id": attempt_id})
     return {"attempt_id": attempt_id, "violation_count": count, "auto_submit_recommended": count >= 5}
-
-
-from fastapi import File, UploadFile
 
 
 @router.post("/questions/bulk-import")
@@ -716,8 +922,8 @@ async def bulk_import_questions(
     ).decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(raw))
     imported = 0
-    with db_session() as conn:
-        cats = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM question_categories").fetchall()}
+    with db_session() as db:
+        cats = {r["name"]: r["id"] for r in db.find("question_categories", projection={"id": 1, "name": 1}, sort=[("id", 1)])}
         default_cat_id = next(iter(cats.values()), None)
         for row in reader:
             stmt = (row.get("statement") or "").strip()
@@ -725,26 +931,26 @@ async def bulk_import_questions(
             if not stmt or corr not in ("A", "B", "C", "D") or not default_cat_id:
                 continue
             cat_id = cats.get((row.get("category") or "").strip(), default_cat_id)
-            conn.execute(
-                """
-                INSERT INTO questions (category_id, statement, option_a, option_b, option_c, option_d, correct_option, explanation, difficulty, marks, negative_marks, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0.25, ?)
-                """,
-                (
-                    cat_id,
-                    stmt,
-                    row.get("option_a", ""),
-                    row.get("option_b", ""),
-                    row.get("option_c", ""),
-                    row.get("option_d", ""),
-                    corr,
-                    row.get("explanation", ""),
-                    (row.get("difficulty") or "MEDIUM").upper(),
-                    user["id"],
-                ),
+            db.insert(
+                "questions",
+                {
+                    "category_id": cat_id,
+                    "statement": stmt,
+                    "option_a": row.get("option_a", ""),
+                    "option_b": row.get("option_b", ""),
+                    "option_c": row.get("option_c", ""),
+                    "option_d": row.get("option_d", ""),
+                    "correct_option": corr,
+                    "explanation": row.get("explanation", ""),
+                    "difficulty": (row.get("difficulty") or "MEDIUM").upper(),
+                    "marks": 1.0,
+                    "negative_marks": 0.25,
+                    "created_by": user["id"],
+                    "created_at": utc_now(),
+                },
             )
             imported += 1
-        log_audit(conn, user["id"], user["role"], "BULK_IMPORT_QUESTIONS", "questions", str(imported))
+        log_audit(db, user["id"], user["role"], "BULK_IMPORT_QUESTIONS", "questions", str(imported))
     return {"imported": imported}
 
 
@@ -753,26 +959,60 @@ def get_live_exam_leaderboard(
     exam_id: int,
     user: dict = Depends(require_roles("STUDENT", "FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT st.roll_number, u.full_name, ea.mcq_score, ea.coding_score,
-                       ea.total_score, ea.max_score, ea.percentage, ea.status, ea.submitted_at
-                FROM exam_attempts ea
-                JOIN students st ON st.id = ea.student_id
-                JOIN users u ON u.id = st.user_id
-                WHERE ea.exam_id = ?
-                ORDER BY ea.total_score DESC, ea.submitted_at ASC
-                LIMIT 50
-                """,
-                (exam_id,),
-            ).fetchall()
+    with db_session() as db:
+        attempts = db.find(
+            "exam_attempts",
+            {"exam_id": exam_id},
+            sort=[("total_score", -1), ("submitted_at", 1), ("id", 1)],
         )
+        student_ids = list({a["student_id"] for a in attempts})
+        students = (
+            db.find(
+                "students",
+                {"id": {"$in": student_ids}},
+                projection={"id": 1, "roll_number": 1, "user_id": 1},
+            )
+            if student_ids
+            else []
+        )
+        user_ids = list({s["user_id"] for s in students})
+        users = (
+            db.find(
+                "users",
+                {"id": {"$in": user_ids}},
+                projection={"id": 1, "full_name": 1},
+            )
+            if user_ids
+            else []
+        )
+    student_map = {s["id"]: s for s in students}
+    user_map = {u["id"]: u for u in users}
+    rows = []
+    for attempt in attempts:
+        student = student_map.get(attempt["student_id"])
+        if not student:
+            continue
+        user = user_map.get(student["user_id"])
+        if not user:
+            continue
+        rows.append(
+            {
+                "roll_number": student["roll_number"],
+                "full_name": user["full_name"],
+                "mcq_score": attempt["mcq_score"],
+                "coding_score": attempt["coding_score"],
+                "total_score": attempt["total_score"],
+                "max_score": attempt["max_score"],
+                "percentage": attempt["percentage"],
+                "status": attempt["status"],
+                "submitted_at": attempt.get("submitted_at"),
+            }
+        )
+        if len(rows) >= 50:
+            break
     return {"exam_id": exam_id, "leaderboard": rows}
 
 
-from fastapi import Form
 from app.examinations.doc_parser import extract_text_from_document, parse_mcq_questions
 
 
@@ -801,54 +1041,52 @@ async def upload_and_analyze_question_paper(
             detail="Could not detect structured MCQs in the uploaded document. Ensure numbered questions with A)-D) options and Answer: X are present.",
         )
 
-    with db_session() as conn:
-        cat = conn.execute("SELECT id FROM question_categories WHERE name = ?", (category_name,)).fetchone()
+    with db_session() as db:
+        cat = db.find_one("question_categories", {"name": category_name}, projection={"id": 1})
         if not cat:
-            cat = conn.execute("SELECT id FROM question_categories ORDER BY id ASC LIMIT 1").fetchone()
+            cat = db.find_one("question_categories", projection={"id": 1}, sort=[("id", 1)])
         cat_id = cat["id"]
 
         qids: list[int] = []
         for item in parsed:
-            cur = conn.execute(
-                """
-                INSERT INTO questions
-                  (category_id, statement, option_a, option_b, option_c, option_d, correct_option, explanation, difficulty, marks, negative_marks, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'MEDIUM', ?, 0.0, ?)
-                """,
-                (
-                    cat_id,
-                    item["statement"],
-                    item["option_a"],
-                    item["option_b"],
-                    item["option_c"],
-                    item["option_d"],
-                    item["correct_option"],
-                    item["explanation"],
-                    marks_per_question,
-                    user["id"],
-                ),
+            qid = db.insert(
+                "questions",
+                {
+                    "category_id": cat_id,
+                    "statement": item["statement"],
+                    "option_a": item["option_a"],
+                    "option_b": item["option_b"],
+                    "option_c": item["option_c"],
+                    "option_d": item["option_d"],
+                    "correct_option": item["correct_option"],
+                    "explanation": item["explanation"],
+                    "difficulty": "MEDIUM",
+                    "marks": marks_per_question,
+                    "negative_marks": 0.0,
+                    "created_by": user["id"],
+                    "created_at": utc_now(),
+                },
             )
-            qids.append(cur.lastrowid)
+            qids.append(qid)
 
         total_marks = round(len(qids) * marks_per_question, 2)
-        qp_cur = conn.execute(
-            """
-            INSERT INTO question_papers
-              (title, subject_code, exam_mode, total_questions, total_marks, question_ids_json, coding_problem_ids_json, instructions, created_by, is_approved)
-            VALUES (?, ?, 'MCQ', ?, ?, ?, '[]', ?, ?, 1)
-            """,
-            (
-                title.strip(),
-                subject_code.strip(),
-                len(qids),
-                total_marks,
-                json.dumps(qids),
-                f"Auto-analyzed from uploaded file: {file.filename}",
-                user["id"],
-            ),
+        qp_id = db.insert(
+            "question_papers",
+            {
+                "title": title.strip(),
+                "subject_code": subject_code.strip(),
+                "exam_mode": "MCQ",
+                "total_questions": len(qids),
+                "total_marks": total_marks,
+                "question_ids_json": list(qids),
+                "coding_problem_ids_json": [],
+                "instructions": f"Auto-analyzed from uploaded file: {file.filename}",
+                "created_by": user["id"],
+                "is_approved": 1,
+                "created_at": utc_now(),
+            },
         )
-        qp_id = qp_cur.lastrowid
-        log_audit(conn, user["id"], user["role"], "UPLOAD_ANALYZE_QUESTION_PAPER", "question_paper", str(qp_id), {"parsed_questions": len(qids)})
+        log_audit(db, user["id"], user["role"], "UPLOAD_ANALYZE_QUESTION_PAPER", "question_paper", str(qp_id), {"parsed_questions": len(qids)})
 
     return {
         "question_paper_id": qp_id,

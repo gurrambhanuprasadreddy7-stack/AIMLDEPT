@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from app.core.auth import require_roles
 from app.core.config import settings
 from app.core.uploads import read_upload_validated
-from app.database.db import db_session, log_audit, rows_to_dicts
+from app.database.db import db_session, log_audit, utc_now
 from app.services.alerts import AlertConfigurationError, deliver_alert
 
 router = APIRouter(prefix="/college", tags=["College Workflows"])
@@ -50,15 +50,20 @@ def create_fee_scholarship_notice(
     ntype = payload.notice_type.upper()
     if ntype not in ("FEE", "SCHOLARSHIP"):
         raise HTTPException(status_code=422, detail="notice_type must be FEE or SCHOLARSHIP.")
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO fee_scholarship_notices (title, notice_type, amount_info, due_date, description, target_batch, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (payload.title, ntype, payload.amount_info, payload.due_date, payload.description, payload.target_batch, user["id"]),
+    with db_session() as db:
+        nid = db.insert(
+            "fee_scholarship_notices",
+            {
+                "title": payload.title,
+                "notice_type": ntype,
+                "amount_info": payload.amount_info,
+                "due_date": payload.due_date,
+                "description": payload.description,
+                "target_batch": payload.target_batch,
+                "created_by": user["id"],
+                "created_at": utc_now(),
+            },
         )
-        nid = cur.lastrowid
     return {"id": nid}
 
 
@@ -66,8 +71,8 @@ def create_fee_scholarship_notice(
 def list_fee_scholarship_notices(
     user: dict = Depends(require_roles("STUDENT", "FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows = rows_to_dicts(conn.execute("SELECT * FROM fee_scholarship_notices ORDER BY id DESC").fetchall())
+    with db_session() as db:
+        rows = db.find("fee_scholarship_notices", sort=[("id", -1)])
     return {"notices": rows}
 
 
@@ -76,18 +81,23 @@ def upsert_timetable_slot(
     payload: TimetableSlotCreate,
     user: dict = Depends(require_roles("SUPER_ADMIN", "HOD", "FACULTY")),
 ):
-    with db_session() as conn:
-        conn.execute(
-            """
-            INSERT INTO timetable_slots (section_id, day_of_week, period_number, subject_code, subject_name, faculty_name, room_no)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(section_id, day_of_week, period_number) DO UPDATE SET
-              subject_code = excluded.subject_code,
-              subject_name = excluded.subject_name,
-              faculty_name = excluded.faculty_name,
-              room_no = excluded.room_no
-            """,
-            (payload.section_id, payload.day_of_week, payload.period_number, payload.subject_code, payload.subject_name, payload.faculty_name, payload.room_no),
+    with db_session() as db:
+        db.upsert(
+            "timetable_slots",
+            {
+                "section_id": payload.section_id,
+                "day_of_week": payload.day_of_week,
+                "period_number": payload.period_number,
+            },
+            {
+                "section_id": payload.section_id,
+                "day_of_week": payload.day_of_week,
+                "period_number": payload.period_number,
+                "subject_code": payload.subject_code,
+                "subject_name": payload.subject_name,
+                "faculty_name": payload.faculty_name,
+                "room_no": payload.room_no,
+            },
         )
     return {"saved": True}
 
@@ -100,11 +110,18 @@ def get_timetable(
     sid = section_id
     if sid is None and user["role"] == "STUDENT" and user.get("student_profile"):
         sid = user["student_profile"].get("section_id")
-    with db_session() as conn:
+    with db_session() as db:
         if sid is not None:
-            rows = rows_to_dicts(conn.execute("SELECT * FROM timetable_slots WHERE section_id = ? ORDER BY day_of_week, period_number", (sid,)).fetchall())
+            rows = db.find(
+                "timetable_slots",
+                {"section_id": sid},
+                sort=[("day_of_week", 1), ("period_number", 1)],
+            )
         else:
-            rows = rows_to_dicts(conn.execute("SELECT * FROM timetable_slots ORDER BY section_id, day_of_week, period_number").fetchall())
+            rows = db.find(
+                "timetable_slots",
+                sort=[("section_id", 1), ("day_of_week", 1), ("period_number", 1)],
+            )
     return {"slots": rows}
 
 
@@ -131,10 +148,10 @@ async def upload_semester_results_csv(
             ),
         )
     saved = 0
-    with db_session() as conn:
+    with db_session() as db:
         for r in reader:
             roll = (r.get("roll_number") or "").strip().upper()
-            stu = conn.execute("SELECT id FROM students WHERE roll_number = ?", (roll,)).fetchone()
+            stu = db.find_one("students", {"roll_number": roll}, projection={"id": 1})
             if not stu:
                 continue
             try:
@@ -152,30 +169,60 @@ async def upload_semester_results_csv(
                     ),
                 ) from exc
             total = internal + external
-            conn.execute(
-                """
-                INSERT INTO semester_results (student_id, semester_number, subject_code, subject_name, internal_marks, external_marks, total_marks, grade, credits, sgpa)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(student_id, semester_number, subject_code) DO UPDATE SET
-                  internal_marks = excluded.internal_marks,
-                  external_marks = excluded.external_marks,
-                  total_marks = excluded.total_marks,
-                  grade = excluded.grade,
-                  sgpa = excluded.sgpa
-                """,
-                (stu["id"], semester_number, r.get("subject_code", ""), r.get("subject_name", ""), internal, external, total, r.get("grade", ""), credits, sgpa),
+            subject_code = r.get("subject_code", "")
+            existing = db.find_one(
+                "semester_results",
+                {
+                    "student_id": stu["id"],
+                    "semester_number": semester_number,
+                    "subject_code": subject_code,
+                },
+                projection={"id": 1},
             )
+            if existing:
+                db.update_one(
+                    "semester_results",
+                    {"id": existing["id"]},
+                    {
+                        "$set": {
+                            "internal_marks": internal,
+                            "external_marks": external,
+                            "total_marks": total,
+                            "grade": r.get("grade", ""),
+                            "sgpa": sgpa,
+                        }
+                    },
+                )
+            else:
+                db.insert(
+                    "semester_results",
+                    {
+                        "student_id": stu["id"],
+                        "semester_number": semester_number,
+                        "subject_code": subject_code,
+                        "subject_name": r.get("subject_name", ""),
+                        "internal_marks": internal,
+                        "external_marks": external,
+                        "total_marks": total,
+                        "grade": r.get("grade", ""),
+                        "credits": credits,
+                        "sgpa": sgpa,
+                        "published_at": utc_now(),
+                    },
+                )
             saved += 1
-        log_audit(conn, user["id"], user["role"], "UPLOAD_SEMESTER_RESULTS", "semester_results", str(saved))
+        log_audit(db, user["id"], user["role"], "UPLOAD_SEMESTER_RESULTS", "semester_results", str(saved))
     return {"saved_records": saved}
 
 
 @router.get("/semester-results/me")
 def get_my_semester_results(user: dict = Depends(require_roles("STUDENT"))):
     stu = user.get("student_profile")
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute("SELECT * FROM semester_results WHERE student_id = ? ORDER BY semester_number DESC, subject_code ASC", (stu["id"],)).fetchall()
+    with db_session() as db:
+        rows = db.find(
+            "semester_results",
+            {"student_id": stu["id"]},
+            sort=[("semester_number", -1), ("subject_code", 1)],
         )
     return {"results": rows}
 
@@ -193,16 +240,20 @@ def send_sms_or_whatsapp_alert(
     except AlertConfigurationError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    with db_session() as conn:
-        cur = conn.execute(
-            "INSERT INTO alert_dispatches "
-            "(channel, recipient, message, status, provider_detail) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (ch, payload.recipient, payload.message, delivery.status, delivery.detail),
+    with db_session() as db:
+        aid = db.insert(
+            "alert_dispatches",
+            {
+                "channel": ch,
+                "recipient": payload.recipient,
+                "message": payload.message,
+                "status": delivery.status,
+                "provider_detail": delivery.detail,
+                "created_at": utc_now(),
+            },
         )
-        aid = cur.lastrowid
         log_audit(
-            conn,
+            db,
             user["id"],
             user["role"],
             "SEND_ALERT",

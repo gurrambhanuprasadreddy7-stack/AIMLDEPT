@@ -8,16 +8,16 @@ This guide deploys:
   Nginx and Let's Encrypt HTTPS.
 - **Code executor**: the same VPS, using a locked-down Docker container
   (`--network none`, read-only root filesystem, dropped capabilities).
-- **Database**: **SQLite**, persisted on the VPS. PostgreSQL is not wired into the
-  data layer yet; see [Database status](#database-status) before planning a
-  managed PostgreSQL deployment.
+- **Database**: **MongoDB** (MongoDB Atlas or a self-hosted MongoDB server),
+  configured with `MONGODB_URI` and `MONGODB_DB`. See
+  [Database](#10-database) for connection and backup details.
 
 ## Before you start: honest production status
 
-1. The current data layer uses `sqlite3` in
-   `backend/app/database/db.py`. `DATABASE_URL` is reserved but is **not read** by
-   the data layer. Do not deploy against PostgreSQL expecting it to work without
-   completing the migration described below.
+1. The data layer uses PyMongo in `backend/app/database/db.py` and talks
+   exclusively to MongoDB. Configure a reachable MongoDB server or Atlas cluster
+   through `MONGODB_URI`; the API refuses to start in production if
+   `MONGODB_URI` or `MONGODB_DB` is missing or malformed.
 2. Coding execution in production requires Docker. Set
    `EXECUTOR_SANDBOX=docker` and build the sandbox image below. If the host cannot
    run Docker, set `EXECUTOR_SANDBOX=disabled`; the API will return HTTP 503 for
@@ -33,7 +33,7 @@ This guide deploys:
 ```bash
 sudo apt update
 sudo apt install -y python3 python3-venv python3-pip nginx \
-  certbot python3-certbot-nginx sqlite3 curl docker.io
+  certbot python3-certbot-nginx curl docker.io
 sudo systemctl enable --now docker
 ```
 
@@ -46,6 +46,22 @@ docker version
 
 Node.js 18+ is only needed on the machine that builds the frontend; it is not
 required on the API server.
+
+### MongoDB
+
+Use either **MongoDB Atlas** (recommended, managed backups and no database
+maintenance on the VPS) or a self-hosted MongoDB 7 server:
+
+- **Atlas:** create a cluster (the free M0 tier is enough for one department),
+  create a database user, add the VPS public IP under **Network Access**, and
+  copy the `mongodb+srv://...` connection string.
+- **Self-hosted:** install MongoDB Community from MongoDB's official apt
+  repository for your Ubuntu release, bind it to `127.0.0.1`, create an
+  application user, and use a URI such as
+  `mongodb://vemu:<url-encoded-password>@127.0.0.1:27017/?authSource=admin`.
+
+Set `MONGODB_URI` and `MONGODB_DB=vemu_aiml` in `backend/.env` below. Never expose
+the database port to the public internet.
 
 ## 2. Create service users and deploy the code
 
@@ -89,13 +105,16 @@ EXECUTOR_MAX_CONCURRENCY=2
 EXECUTOR_SANDBOX=docker
 EXECUTOR_DOCKER_IMAGE=vemu-executor:latest
 CODING_EXECUTION_ENABLED=true
-SQLITE_PATH=/var/lib/vemu-aiml/vemu_aiml.db
+MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
+MONGODB_DB=vemu_aiml
+# Self-hosted example instead of Atlas:
+# MONGODB_URI=mongodb://vemu:<url-encoded-password>@127.0.0.1:27017/?authSource=admin
 UPLOAD_DIR=/var/lib/vemu-aiml/uploads
 BACKUP_DIR=/var/backups/vemu-aiml
 ```
 
-Keep the database and uploads outside the application directory so a deploy does
-not overwrite them:
+Keep uploads and backups outside the application directory so a deploy does not
+overwrite them:
 
 ```bash
 sudo mkdir -p /var/lib/vemu-aiml /var/backups/vemu-aiml
@@ -174,8 +193,8 @@ User=vemu
 Group=vemu
 WorkingDirectory=/opt/vemu-aiml/backend
 EnvironmentFile=/opt/vemu-aiml/backend/.env
-# Keep one API worker while SQLite is the database. Increase only after
-# migrating to PostgreSQL or confirming your write concurrency is safe.
+# Keep one API worker so the in-process rate-limit and one-time credential
+# stores stay consistent. Use a shared store before adding workers.
 ExecStart=/opt/vemu-aiml/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 Restart=always
 RestartSec=3
@@ -320,9 +339,9 @@ manager; there is no public admin registration.
 
 ## 8. Backups and restore
 
-The platform ships a consistent backup command that uses SQLite's online backup
-API, verifies the resulting database, hashes it, and stores the database plus all
-uploads in one ZIP archive:
+The platform ships a backup command that snapshots every MongoDB collection to
+Extended JSON, hashes the snapshot, and stores the database snapshot plus all
+uploads in one verified ZIP archive:
 
 ```bash
 cd /opt/vemu-aiml/backend
@@ -365,11 +384,14 @@ sudo systemctl start vemu-backend vemu-executor
 curl https://api-aiml.vemu.org/health
 ```
 
-Restore keeps the previous database as `vemu_aiml.db.pre-restore` and the
-previous uploads as `uploads.pre-restore`. Always stop both services before
-restoring; replacing a live SQLite database can corrupt open transactions.
-Super Admins can also create, verify, and download backups from
-`/api/v1/admin/backups`, but restore is intentionally CLI-only.
+Restore validates the archive, writes a `pre-restore-*.json` snapshot of the
+existing MongoDB database into `BACKUP_DIR`, replaces the collections (including
+indexes and id counters), and keeps the previous uploads as
+`uploads.pre-restore`. Always stop both services before restoring and take a
+fresh backup first. In addition to `backup_cli.py`, enable your MongoDB
+provider's own backups/snapshots (for example Atlas Cloud Backup). Super Admins
+can also create, verify, and download archives from `/api/v1/admin/backups`, but
+restore is intentionally CLI-only.
 
 ## 9. SMS, WhatsApp, and email delivery
 
@@ -402,25 +424,29 @@ gateway. In production, an unconfigured relay returns HTTP `503` for SMS,
 WhatsApp, and email dispatches; the platform never reports a message as sent when
 it was only written to the local database. `IN_APP` alerts are always stored.
 
-## 10. Database status
+## 10. Database
 
-The platform currently supports **SQLite only**. `app/database/db.py` imports
-`sqlite3` directly and the schema uses SQLite-specific SQL. The `DATABASE_URL`
-setting is reserved for a future migration and has no effect.
+The platform uses **MongoDB** through PyMongo (`backend/app/database/db.py`).
+`MONGODB_URI` selects either MongoDB Atlas or a self-hosted server, and
+`MONGODB_DB` names the database (default `vemu_aiml`). At startup the backend
+creates the application collections, indexes, and atomic numeric-id counters
+automatically; no manual schema migration is needed. With
+`ENVIRONMENT=production`, startup fails fast if `MONGODB_URI` is missing,
+malformed, or still contains a `CHANGE_ME` placeholder, or if `MONGODB_DB` is
+empty.
 
-For the planned PostgreSQL move, the work includes:
+Operational notes:
 
-1. Replace the raw `sqlite3` connection/session layer with SQLAlchemy or a
-   PostgreSQL driver and convert `?` placeholders to the chosen style.
-2. Port SQLite-specific schema definitions and date handling.
-3. Re-test transactions, uniqueness constraints, and report queries under
-   concurrent writes.
-4. Move uploads to object storage if multiple API instances are used.
-5. Switch backups from `backup_cli.py` to `pg_dump` and object storage.
-
-Until that work is complete and tested, use SQLite on a persistent disk with
-regular backups. A single backend worker is recommended to avoid write-lock
-contention.
+- Enable backups on your MongoDB deployment (Atlas Cloud Backup/snapshots, or
+  `mongodump`/replica-set snapshots for self-hosted) in addition to
+  `backup_cli.py`, which covers both the database and uploaded files.
+- The automated test suite runs against an in-process mongomock database when
+  `USE_MONGOMOCK=1` is set, so it needs no MongoDB server.
+- Rate-limit counters and the one-time credentials vault are process-local and
+  fit a single API worker. Use a shared store such as Redis before scaling the
+  API to multiple workers or instances.
+- If you run multiple API instances, move uploads to shared object storage as
+  well.
 
 ## 11. Operations and upgrades
 
@@ -465,7 +491,8 @@ Update procedure:
       copied off the server.
 - [ ] Alert webhook configured with a 32+ character secret and verified against
       `X-VEMU-Signature`.
-- [ ] SQLite file, uploads, and backups are on persistent storage.
+- [ ] MongoDB configured (Atlas or self-hosted) with backups enabled; uploads
+      and backup archives are on persistent storage.
 - [ ] `pip check` and the GitHub Actions CI workflow pass before deploying.
 - [ ] All public and portal routes smoke-tested on the deployed domain.
 - [ ] Placeholder faculty, labs, stats, and placement records replaced with

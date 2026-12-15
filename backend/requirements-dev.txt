@@ -3,3 +3,5 @@
 # Starlette's TestClient uses httpx2 when available and deprecates httpx.
 httpx2==2.18.1
 pytest==9.2.0
+# In-memory MongoDB used by the automated test suite (no server required).
+mongomock==4.3.0

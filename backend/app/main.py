@@ -19,7 +19,7 @@ from app.api.college_workflows import router as college_router
 from app.attendance.routes import router as attendance_router
 from app.coding.routes import router as coding_router
 from app.core.config import settings
-from app.database.db import db_session
+from app.database.db import close_client, get_client
 from app.database.init_db import initialize_database
 from app.examinations.routes import router as exam_router
 from app.middleware.security_middleware import SecurityHeadersAndRateLimitMiddleware
@@ -34,7 +34,10 @@ IS_PRODUCTION = settings.ENVIRONMENT == "production"
 async def lifespan(_app: FastAPI):
     # Clean bootstrap only: never seed demo accounts or sample exam content at runtime.
     initialize_database()
-    yield
+    try:
+        yield
+    finally:
+        close_client()
 
 
 app = FastAPI(
@@ -93,8 +96,7 @@ def health_check():
     """Readiness probe: verifies the database and upload directory are usable."""
     checks = {"database": "ok", "uploads": "ok"}
     try:
-        with db_session() as conn:
-            conn.execute("SELECT 1").fetchone()
+        get_client().admin.command("ping")
     except Exception:
         logger.exception("Health check: database is unavailable")
         checks["database"] = "unavailable"

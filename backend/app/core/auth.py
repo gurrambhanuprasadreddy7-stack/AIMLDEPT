@@ -7,7 +7,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.security import decode_token
-from app.database.db import db_session, row_to_dict
+from app.database.db import db_session
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -34,17 +34,24 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     user_id = int(payload["sub"])
-    with db_session() as conn:
-        user = row_to_dict(
-            conn.execute(
-                """
-                SELECT id, email, username, full_name, role, is_active,
-                       must_change_password, password_changed_at, token_version,
-                       phone, avatar_url
-                FROM users WHERE id = ?
-                """,
-                (user_id,),
-            ).fetchone()
+    with db_session() as db:
+        user = db.find_one(
+            "users",
+            {"id": user_id},
+            projection={
+                "_id": 0,
+                "id": 1,
+                "email": 1,
+                "username": 1,
+                "full_name": 1,
+                "role": 1,
+                "is_active": 1,
+                "must_change_password": 1,
+                "password_changed_at": 1,
+                "token_version": 1,
+                "phone": 1,
+                "avatar_url": 1,
+            },
         )
         if not user or not user["is_active"]:
             raise HTTPException(
@@ -58,15 +65,9 @@ def get_current_user(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         if user["role"] == "STUDENT":
-            student = row_to_dict(
-                conn.execute("SELECT * FROM students WHERE user_id = ?", (user_id,)).fetchone()
-            )
-            user["student_profile"] = student
+            user["student_profile"] = db.find_one("students", {"user_id": user_id})
         elif user["role"] in ("FACULTY", "HOD", "PLACEMENT_COORDINATOR"):
-            fac = row_to_dict(
-                conn.execute("SELECT * FROM faculty WHERE user_id = ?", (user_id,)).fetchone()
-            )
-            user["faculty_profile"] = fac
+            user["faculty_profile"] = db.find_one("faculty", {"user_id": user_id})
 
     user["must_change_password"] = bool(user["must_change_password"])
     if user["must_change_password"]:

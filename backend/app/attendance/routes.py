@@ -1,7 +1,6 @@
 """Attendance Management System: Faculty marking, Student self-dashboard, HOD/Admin reports & Excel/PDF exports."""
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -10,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.core.auth import get_current_user, require_roles
 from app.core.config import settings
-from app.database.db import db_session, log_audit, row_to_dict, rows_to_dicts, utc_now
+from app.database.db import db_session, log_audit, utc_now
 from app.services.reports import generate_excel_report, generate_pdf_report
 
 router = APIRouter(prefix="/attendance", tags=["Attendance Management"])
@@ -43,10 +42,14 @@ class AttendanceCorrectionDecision(BaseModel):
     decision: str = Field(...)
 
 
-def _get_thresholds(conn) -> tuple[float, float, int]:
-    row = conn.execute("SELECT value_json FROM department_settings WHERE key = 'attendance_thresholds'").fetchone()
-    if row:
-        cfg = json.loads(row["value_json"])
+def _get_thresholds(db) -> tuple[float, float, int]:
+    row = db.find_one(
+        "department_settings",
+        {"key": "attendance_thresholds"},
+        projection={"value_json": 1},
+    )
+    cfg = (row or {}).get("value_json")
+    if isinstance(cfg, dict):
         return (
             float(cfg.get("warning_threshold", settings.ATTENDANCE_WARNING_THRESHOLD)),
             float(cfg.get("critical_threshold", settings.ATTENDANCE_CRITICAL_THRESHOLD)),
@@ -69,16 +72,18 @@ def _classify_alert(pct: float, warn: float, crit: float) -> str:
 
 @router.get("/meta")
 def get_attendance_metadata(user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN"))):
-    with db_session() as conn:
-        years = rows_to_dicts(conn.execute("SELECT * FROM academic_years ORDER BY id DESC").fetchall())
-        semesters = rows_to_dicts(conn.execute("SELECT * FROM semesters ORDER BY semester_number ASC").fetchall())
-        sections = rows_to_dicts(conn.execute("SELECT * FROM sections ORDER BY id ASC").fetchall())
+    with db_session() as db:
+        years = db.find("academic_years", sort=[("id", -1)])
+        semesters = db.find("semesters", sort=[("semester_number", 1)])
+        sections = db.find("sections", sort=[("id", 1)])
         if user["role"] == "FACULTY" and user.get("faculty_profile"):
-            subjects = rows_to_dicts(
-                conn.execute("SELECT * FROM subjects WHERE faculty_id = ? ORDER BY code ASC", (user["faculty_profile"]["id"],)).fetchall()
+            subjects = db.find(
+                "subjects",
+                {"faculty_id": user["faculty_profile"]["id"]},
+                sort=[("code", 1)],
             )
         else:
-            subjects = rows_to_dicts(conn.execute("SELECT * FROM subjects ORDER BY code ASC").fetchall())
+            subjects = db.find("subjects", sort=[("code", 1)])
     return {"academic_years": years, "semesters": semesters, "sections": sections, "subjects": subjects}
 
 
@@ -87,18 +92,34 @@ def get_students_for_section(
     section_id: int,
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        students = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT s.id, s.roll_number, u.full_name, u.email
-                FROM students s
-                JOIN users u ON u.id = s.user_id
-                WHERE s.section_id = ? AND u.is_active = 1
-                ORDER BY s.roll_number ASC
-                """,
-                (section_id,),
-            ).fetchall()
+    with db_session() as db:
+        student_rows = db.find(
+            "students",
+            {"section_id": section_id},
+            projection={"id": 1, "roll_number": 1, "user_id": 1},
+            sort=[("roll_number", 1)],
+        )
+        user_ids = [s["user_id"] for s in student_rows if s.get("user_id") is not None]
+        users = {
+            u["id"]: u
+            for u in db.find(
+                "users",
+                {"id": {"$in": user_ids}},
+                projection={"id": 1, "full_name": 1, "email": 1, "is_active": 1},
+            )
+        } if user_ids else {}
+    students = []
+    for s in student_rows:
+        u = users.get(s.get("user_id"))
+        if not u or not u.get("is_active"):
+            continue
+        students.append(
+            {
+                "id": s["id"],
+                "roll_number": s["roll_number"],
+                "full_name": u.get("full_name"),
+                "email": u.get("email"),
+            }
         )
     return {"students": students}
 
@@ -108,29 +129,35 @@ def create_attendance_session(
     payload: AttendanceSessionCreate,
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        subject = row_to_dict(conn.execute("SELECT * FROM subjects WHERE id = ?", (payload.subject_id,)).fetchone())
+    with db_session() as db:
+        subject = db.find_one("subjects", {"id": payload.subject_id})
         if not subject:
             raise HTTPException(status_code=404, detail="Subject not found.")
 
         faculty_id = None
         if user["role"] == "FACULTY":
             fac = user.get("faculty_profile")
-            if not fac or (subject["faculty_id"] and subject["faculty_id"] != fac["id"]):
+            if not fac or (subject.get("faculty_id") and subject["faculty_id"] != fac["id"]):
                 raise HTTPException(status_code=403, detail="You are not assigned to this subject.")
             faculty_id = fac["id"]
         else:
-            faculty_id = subject["faculty_id"]
+            faculty_id = subject.get("faculty_id")
             if not faculty_id:
-                fac_row = conn.execute("SELECT id FROM faculty ORDER BY id ASC LIMIT 1").fetchone()
-                if not fac_row:
+                fac_doc = db.find_one("faculty", sort=[("id", 1)], projection={"id": 1})
+                if not fac_doc:
                     raise HTTPException(status_code=400, detail="No faculty profile linked to this subject.")
-                faculty_id = fac_row["id"]
+                faculty_id = fac_doc["id"]
 
-        dup = conn.execute(
-            "SELECT id FROM attendance_sessions WHERE section_id = ? AND subject_id = ? AND session_date = ? AND period_number = ?",
-            (payload.section_id, payload.subject_id, payload.session_date, payload.period_number),
-        ).fetchone()
+        dup = db.find_one(
+            "attendance_sessions",
+            {
+                "section_id": payload.section_id,
+                "subject_id": payload.subject_id,
+                "session_date": payload.session_date,
+                "period_number": payload.period_number,
+            },
+            projection={"id": 1},
+        )
         if dup:
             raise HTTPException(
                 status_code=409,
@@ -138,38 +165,39 @@ def create_attendance_session(
             )
 
         now = utc_now()
-        cur = conn.execute(
-            """
-            INSERT INTO attendance_sessions
-              (academic_year_id, semester_id, section_id, subject_id, faculty_id, session_date, period_number, topic_covered, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.academic_year_id,
-                payload.semester_id,
-                payload.section_id,
-                payload.subject_id,
-                faculty_id,
-                payload.session_date,
-                payload.period_number,
-                payload.topic_covered,
-                now,
-                now,
-            ),
+        session_id = db.insert(
+            "attendance_sessions",
+            {
+                "academic_year_id": payload.academic_year_id,
+                "semester_id": payload.semester_id,
+                "section_id": payload.section_id,
+                "subject_id": payload.subject_id,
+                "faculty_id": faculty_id,
+                "session_date": payload.session_date,
+                "period_number": payload.period_number,
+                "topic_covered": payload.topic_covered,
+                "locked": 0,
+                "is_released": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
         )
-        session_id = cur.lastrowid
 
         for rec in payload.records:
-            conn.execute(
-                """
-                INSERT INTO attendance_records (session_id, student_id, status, remarks, updated_by, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (session_id, rec.student_id, rec.status, rec.remarks, user["id"], now),
+            db.insert(
+                "attendance_records",
+                {
+                    "session_id": session_id,
+                    "student_id": rec.student_id,
+                    "status": rec.status,
+                    "remarks": rec.remarks,
+                    "updated_by": user["id"],
+                    "updated_at": now,
+                },
             )
 
         log_audit(
-            conn,
+            db,
             user["id"],
             user["role"],
             "MARK_ATTENDANCE",
@@ -186,12 +214,12 @@ def update_attendance_session(
     records: list[AttendanceEntry],
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        sess = row_to_dict(conn.execute("SELECT * FROM attendance_sessions WHERE id = ?", (session_id,)).fetchone())
+    with db_session() as db:
+        sess = db.find_one("attendance_sessions", {"id": session_id})
         if not sess:
             raise HTTPException(status_code=404, detail="Attendance session not found.")
 
-        _, _, edit_window_hours = _get_thresholds(conn)
+        _, _, edit_window_hours = _get_thresholds(db)
         if user["role"] == "FACULTY":
             fac = user.get("faculty_profile")
             if not fac or sess["faculty_id"] != fac["id"]:
@@ -204,15 +232,20 @@ def update_attendance_session(
 
         now = utc_now()
         for rec in records:
-            conn.execute(
-                """
-                UPDATE attendance_records SET status = ?, remarks = ?, updated_by = ?, updated_at = ?
-                WHERE session_id = ? AND student_id = ?
-                """,
-                (rec.status, rec.remarks, user["id"], now, session_id, rec.student_id),
+            db.update_one(
+                "attendance_records",
+                {"session_id": session_id, "student_id": rec.student_id},
+                {
+                    "$set": {
+                        "status": rec.status,
+                        "remarks": rec.remarks,
+                        "updated_by": user["id"],
+                        "updated_at": now,
+                    }
+                },
             )
-        conn.execute("UPDATE attendance_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
-        log_audit(conn, user["id"], user["role"], "UPDATE_ATTENDANCE", "attendance_session", str(session_id), {"updated_count": len(records)})
+        db.update_one("attendance_sessions", {"id": session_id}, {"$set": {"updated_at": now}})
+        log_audit(db, user["id"], user["role"], "UPDATE_ATTENDANCE", "attendance_session", str(session_id), {"updated_count": len(records)})
     return {"message": "Attendance session updated."}
 
 
@@ -221,19 +254,25 @@ def request_attendance_correction(
     payload: AttendanceCorrectionCreate,
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rec = row_to_dict(conn.execute("SELECT * FROM attendance_records WHERE id = ?", (payload.attendance_record_id,)).fetchone())
+    with db_session() as db:
+        rec = db.find_one("attendance_records", {"id": payload.attendance_record_id})
         if not rec:
             raise HTTPException(status_code=404, detail="Attendance record not found.")
-        cur = conn.execute(
-            """
-            INSERT INTO attendance_corrections (attendance_record_id, requested_by, previous_status, requested_status, reason, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (rec["id"], user["id"], rec["status"], payload.requested_status, payload.reason, utc_now()),
+        cid = db.insert(
+            "attendance_corrections",
+            {
+                "attendance_record_id": rec["id"],
+                "requested_by": user["id"],
+                "previous_status": rec["status"],
+                "requested_status": payload.requested_status,
+                "reason": payload.reason,
+                "approval_status": "PENDING",
+                "reviewed_by": None,
+                "reviewed_at": None,
+                "created_at": utc_now(),
+            },
         )
-        cid = cur.lastrowid
-        log_audit(conn, user["id"], user["role"], "REQUEST_ATTENDANCE_CORRECTION", "attendance_correction", str(cid))
+        log_audit(db, user["id"], user["role"], "REQUEST_ATTENDANCE_CORRECTION", "attendance_correction", str(cid))
     return {"correction_id": cid, "status": "PENDING"}
 
 
@@ -243,21 +282,23 @@ def review_attendance_correction(
     payload: AttendanceCorrectionDecision,
     user: dict = Depends(require_roles("HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        corr = row_to_dict(conn.execute("SELECT * FROM attendance_corrections WHERE id = ?", (correction_id,)).fetchone())
+    with db_session() as db:
+        corr = db.find_one("attendance_corrections", {"id": correction_id})
         if not corr:
             raise HTTPException(status_code=404, detail="Correction request not found.")
         now = utc_now()
-        conn.execute(
-            "UPDATE attendance_corrections SET approval_status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
-            (payload.decision, user["id"], now, correction_id),
+        db.update_one(
+            "attendance_corrections",
+            {"id": correction_id},
+            {"$set": {"approval_status": payload.decision, "reviewed_by": user["id"], "reviewed_at": now}},
         )
         if payload.decision == "APPROVED":
-            conn.execute(
-                "UPDATE attendance_records SET status = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-                (corr["requested_status"], user["id"], now, corr["attendance_record_id"]),
+            db.update_one(
+                "attendance_records",
+                {"id": corr["attendance_record_id"]},
+                {"$set": {"status": corr["requested_status"], "updated_by": user["id"], "updated_at": now}},
             )
-        log_audit(conn, user["id"], user["role"], f"CORRECTION_{payload.decision}", "attendance_correction", str(correction_id))
+        log_audit(db, user["id"], user["role"], f"CORRECTION_{payload.decision}", "attendance_correction", str(correction_id))
     return {"correction_id": correction_id, "status": payload.decision}
 
 
@@ -267,22 +308,60 @@ def get_my_attendance(user: dict = Depends(require_roles("STUDENT"))):
     if not stu:
         raise HTTPException(status_code=404, detail="Student profile not found.")
     student_id = stu["id"]
-    with db_session() as conn:
-        warn_t, crit_t, _ = _get_thresholds(conn)
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT ar.id, ar.status, ar.remarks, s.session_date, s.period_number, s.topic_covered,
-                       sub.id AS subject_id, sub.code AS subject_code, sub.name AS subject_name
-                FROM attendance_records ar
-                JOIN attendance_sessions s ON s.id = ar.session_id
-                JOIN subjects sub ON sub.id = s.subject_id
-                WHERE ar.student_id = ? AND s.is_released = 1
-                ORDER BY s.session_date DESC, s.period_number DESC
-                """,
-                (student_id,),
-            ).fetchall()
+    with db_session() as db:
+        warn_t, crit_t, _ = _get_thresholds(db)
+        record_rows = db.find(
+            "attendance_records",
+            {"student_id": student_id},
+            projection={"id": 1, "session_id": 1, "status": 1, "remarks": 1},
         )
+        record_session_ids = sorted({r["session_id"] for r in record_rows if r.get("session_id") is not None})
+        sessions = {
+            s["id"]: s
+            for s in db.find(
+                "attendance_sessions",
+                {"id": {"$in": record_session_ids}, "is_released": 1},
+                projection={
+                    "id": 1,
+                    "subject_id": 1,
+                    "session_date": 1,
+                    "period_number": 1,
+                    "topic_covered": 1,
+                },
+            )
+        } if record_session_ids else {}
+        subject_ids = sorted({s["subject_id"] for s in sessions.values() if s.get("subject_id") is not None})
+        subjects = {
+            sub["id"]: sub
+            for sub in db.find(
+                "subjects",
+                {"id": {"$in": subject_ids}},
+                projection={"id": 1, "code": 1, "name": 1},
+            )
+        } if subject_ids else {}
+
+    rows: list[dict] = []
+    for r in record_rows:
+        s = sessions.get(r.get("session_id"))
+        if not s:
+            continue
+        sub = subjects.get(s.get("subject_id"))
+        if not sub:
+            continue
+        rows.append(
+            {
+                "id": r["id"],
+                "status": r["status"],
+                "remarks": r.get("remarks", ""),
+                "session_date": s["session_date"],
+                "period_number": s["period_number"],
+                "topic_covered": s.get("topic_covered", ""),
+                "subject_id": sub["id"],
+                "subject_code": sub["code"],
+                "subject_name": sub["name"],
+            }
+        )
+    rows.sort(key=lambda row: (row["session_date"], row["period_number"]), reverse=True)
 
     total_conducted = len(rows)
     attended = sum(1 for r in rows if r["status"] in ("PRESENT", "ON_DUTY"))
@@ -338,40 +417,91 @@ def get_my_attendance(user: dict = Depends(require_roles("STUDENT"))):
     }
 
 
-def _build_report_rows(conn, section_id: Optional[int], subject_id: Optional[int], shortage_only: bool):
-    warn_t, crit_t, _ = _get_thresholds(conn)
-    sql = """
-        SELECT st.roll_number, u.full_name, sec.name AS section_name,
-               COUNT(ar.id) AS conducted,
-               SUM(CASE WHEN ar.status IN ('PRESENT', 'ON_DUTY') THEN 1 ELSE 0 END) AS attended
-        FROM students st
-        JOIN users u ON u.id = st.user_id
-        LEFT JOIN sections sec ON sec.id = st.section_id
-        LEFT JOIN attendance_records ar ON ar.student_id = st.id
-        LEFT JOIN attendance_sessions s ON s.id = ar.session_id
-        WHERE 1=1
-    """
-    params: list = []
+def _build_report_rows(db, section_id: Optional[int], subject_id: Optional[int], shortage_only: bool):
+    warn_t, crit_t, _ = _get_thresholds(db)
+
+    student_filter: dict = {}
     if section_id is not None:
-        sql += " AND st.section_id = ?"
-        params.append(section_id)
-    if subject_id is not None:
-        sql += " AND s.subject_id = ?"
-        params.append(subject_id)
-    sql += " GROUP BY st.id ORDER BY st.roll_number ASC"
-    raw = rows_to_dicts(conn.execute(sql, params).fetchall())
+        student_filter["section_id"] = section_id
+    students = db.find(
+        "students",
+        student_filter,
+        projection={"id": 1, "roll_number": 1, "section_id": 1, "user_id": 1},
+    )
+    student_ids = [s["id"] for s in students]
+    user_ids = sorted({s["user_id"] for s in students if s.get("user_id") is not None})
+    section_ids = sorted({s["section_id"] for s in students if s.get("section_id") is not None})
+
+    users = {
+        u["id"]: u
+        for u in db.find(
+            "users",
+            {"id": {"$in": user_ids}},
+            projection={"id": 1, "full_name": 1},
+        )
+    } if user_ids else {}
+    sections = {
+        sec["id"]: sec
+        for sec in db.find(
+            "sections",
+            {"id": {"$in": section_ids}},
+            projection={"id": 1, "name": 1},
+        )
+    } if section_ids else {}
+
+    records = db.find(
+        "attendance_records",
+        {"student_id": {"$in": student_ids}},
+        projection={"id": 1, "student_id": 1, "session_id": 1, "status": 1},
+    ) if student_ids else []
+    record_session_ids = sorted({r["session_id"] for r in records if r.get("session_id") is not None})
+
+    # Replaces the JOIN + WHERE s.subject_id = ? filter: only records whose
+    # session belongs to the requested subject are counted.
+    matching_session_ids: set = set()
+    if subject_id is not None and record_session_ids:
+        matching_session_ids = {
+            s["id"]
+            for s in db.find(
+                "attendance_sessions",
+                {"id": {"$in": record_session_ids}, "subject_id": subject_id},
+                projection={"id": 1},
+            )
+        }
+
+    counts: dict[int, dict[str, int]] = {sid: {"conducted": 0, "attended": 0} for sid in student_ids}
+    for r in records:
+        sid = r.get("student_id")
+        if sid not in counts:
+            continue
+        if subject_id is not None and r.get("session_id") not in matching_session_ids:
+            continue
+        counts[sid]["conducted"] += 1
+        if r.get("status") in ("PRESENT", "ON_DUTY"):
+            counts[sid]["attended"] += 1
+
+    students.sort(key=lambda s: s.get("roll_number") or "")
     result = []
-    for r in raw:
-        conducted = int(r["conducted"] or 0)
-        attended = int(r["attended"] or 0)
+    for st in students:
+        u = users.get(st.get("user_id"))
+        if not u:
+            continue
+        student_counts = counts[st["id"]]
+        conducted = int(student_counts["conducted"])
+        attended = int(student_counts["attended"])
+        # The old WHERE clause on the LEFT JOINed sessions table excluded
+        # students with no attendance rows for the requested subject.
+        if subject_id is not None and conducted == 0:
+            continue
         pct = round((attended / conducted) * 100.0, 2) if conducted > 0 else 0.0
         alert = _classify_alert(pct, warn_t, crit_t) if conducted > 0 else "NORMAL"
         if shortage_only and not (conducted > 0 and pct < warn_t):
             continue
+        sec = sections.get(st.get("section_id"))
         result.append({
-            "roll_number": r["roll_number"],
-            "student_name": r["full_name"],
-            "section": r["section_name"] or "-",
+            "roll_number": st.get("roll_number"),
+            "student_name": u.get("full_name"),
+            "section": (sec.get("name") if sec else None) or "-",
             "conducted": conducted,
             "attended": attended,
             "absent": conducted - attended,
@@ -388,9 +518,9 @@ def get_attendance_reports(
     shortage_only: bool = False,
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows, warn_t, crit_t = _build_report_rows(conn, section_id, subject_id, shortage_only)
-        total_sessions = conn.execute("SELECT COUNT(*) FROM attendance_sessions").fetchone()[0]
+    with db_session() as db:
+        rows, warn_t, crit_t = _build_report_rows(db, section_id, subject_id, shortage_only)
+        total_sessions = db.count("attendance_sessions")
     shortage_count = sum(1 for r in rows if r["status"] in ("WARNING", "CRITICAL"))
     return {
         "total_sessions": total_sessions,
@@ -412,8 +542,8 @@ def export_attendance_report(
     shortage_only: bool = False,
     user: dict = Depends(require_roles("HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows, warn_t, crit_t = _build_report_rows(conn, section_id, subject_id, shortage_only)
+    with db_session() as db:
+        rows, warn_t, crit_t = _build_report_rows(db, section_id, subject_id, shortage_only)
 
     headers = ["Roll Number", "Student Name", "Section", "Conducted", "Attended", "Absent", "Percentage (%)", "Status"]
     matrix = [
@@ -463,36 +593,63 @@ def submit_leave_od_request(payload: LeaveOdRequestCreate, user: dict = Depends(
     if payload.request_type not in ("ON_DUTY", "MEDICAL_LEAVE", "OTHER"):
         raise HTTPException(status_code=422, detail="Invalid request_type.")
     stu = user.get("student_profile")
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO leave_od_requests (student_id, request_type, from_date, to_date, reason, proof_url)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (stu["id"], payload.request_type, payload.from_date, payload.to_date, payload.reason, payload.proof_url),
+    with db_session() as db:
+        rid = db.insert(
+            "leave_od_requests",
+            {
+                "student_id": stu["id"],
+                "request_type": payload.request_type,
+                "from_date": payload.from_date,
+                "to_date": payload.to_date,
+                "reason": payload.reason,
+                "proof_url": payload.proof_url,
+                "status": "PENDING",
+                "reviewed_by": None,
+                "reviewed_at": None,
+                "created_at": utc_now(),
+            },
         )
-        rid = cur.lastrowid
     return {"id": rid, "status": "PENDING"}
 
 
 @router.get("/leave-od")
 def list_leave_od_requests(user: dict = Depends(require_roles("STUDENT", "FACULTY", "HOD", "SUPER_ADMIN"))):
-    with db_session() as conn:
+    with db_session() as db:
         if user["role"] == "STUDENT":
             stu = user.get("student_profile")
-            rows = rows_to_dicts(conn.execute("SELECT * FROM leave_od_requests WHERE student_id = ? ORDER BY id DESC", (stu["id"],)).fetchall())
+            rows = db.find("leave_od_requests", {"student_id": stu["id"]}, sort=[("id", -1)])
         else:
-            rows = rows_to_dicts(
-                conn.execute(
-                    """
-                    SELECT lr.*, s.roll_number, u.full_name
-                    FROM leave_od_requests lr
-                    JOIN students s ON s.id = lr.student_id
-                    JOIN users u ON u.id = s.user_id
-                    ORDER BY lr.id DESC
-                    """
-                ).fetchall()
-            )
+            requests = db.find("leave_od_requests", sort=[("id", -1)])
+            student_ids = sorted({lr["student_id"] for lr in requests if lr.get("student_id") is not None})
+            students = {
+                s["id"]: s
+                for s in db.find(
+                    "students",
+                    {"id": {"$in": student_ids}},
+                    projection={"id": 1, "roll_number": 1, "user_id": 1},
+                )
+            } if student_ids else {}
+            user_ids = sorted({s["user_id"] for s in students.values() if s.get("user_id") is not None})
+            users = {
+                u["id"]: u
+                for u in db.find(
+                    "users",
+                    {"id": {"$in": user_ids}},
+                    projection={"id": 1, "full_name": 1},
+                )
+            } if user_ids else {}
+            rows = []
+            for lr in requests:
+                s = students.get(lr.get("student_id"))
+                if not s:
+                    continue
+                u = users.get(s.get("user_id"))
+                if not u:
+                    continue
+                row = dict(lr)
+                row["roll_number"] = s.get("roll_number")
+                row["full_name"] = u.get("full_name")
+                rows.append(row)
     return {"requests": rows}
 
 
@@ -504,51 +661,68 @@ def review_leave_od_request(
 ):
     if payload.decision not in ("APPROVED", "REJECTED"):
         raise HTTPException(status_code=422, detail="decision must be APPROVED or REJECTED.")
-    with db_session() as conn:
-        req = row_to_dict(conn.execute("SELECT * FROM leave_od_requests WHERE id = ?", (req_id,)).fetchone())
+    with db_session() as db:
+        req = db.find_one("leave_od_requests", {"id": req_id})
         if not req:
             raise HTTPException(status_code=404, detail="Leave/OD request not found.")
         now = utc_now()
-        conn.execute(
-            "UPDATE leave_od_requests SET status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
-            (payload.decision, user["id"], now, req_id),
+        db.update_one(
+            "leave_od_requests",
+            {"id": req_id},
+            {"$set": {"status": payload.decision, "reviewed_by": user["id"], "reviewed_at": now}},
         )
         updated_records = 0
-        if payload.decision == "APPROVED" and req["request_type"] == "ON_DUTY":
-            cur = conn.execute(
-                """
-                UPDATE attendance_records
-                SET status = 'ON_DUTY', remarks = 'Approved OD Request', updated_by = ?, updated_at = ?
-                WHERE student_id = ? AND status = 'ABSENT' AND session_id IN (
-                    SELECT id FROM attendance_sessions WHERE session_date BETWEEN ? AND ?
+        if payload.decision == "APPROVED" and req.get("request_type") == "ON_DUTY":
+            session_ids = [
+                s["id"]
+                for s in db.find(
+                    "attendance_sessions",
+                    {"session_date": {"$gte": req["from_date"], "$lte": req["to_date"]}},
+                    projection={"id": 1},
                 )
-                """,
-                (user["id"], now, req["student_id"], req["from_date"], req["to_date"]),
-            )
-            updated_records = cur.rowcount
-        log_audit(conn, user["id"], user["role"], f"LEAVE_OD_{payload.decision}", "leave_od_request", str(req_id))
+            ]
+            if session_ids:
+                updated_records = db.update_many(
+                    "attendance_records",
+                    {"student_id": req["student_id"], "status": "ABSENT", "session_id": {"$in": session_ids}},
+                    {
+                        "$set": {
+                            "status": "ON_DUTY",
+                            "remarks": "Approved OD Request",
+                            "updated_by": user["id"],
+                            "updated_at": now,
+                        }
+                    },
+                )
+        log_audit(db, user["id"], user["role"], f"LEAVE_OD_{payload.decision}", "leave_od_request", str(req_id))
     return {"id": req_id, "status": payload.decision, "attendance_records_updated_to_od": updated_records}
 
 
 @router.post("/alerts/dispatch")
 def dispatch_low_attendance_alerts(user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN"))):
     """Create notifications for all students below warning/critical attendance thresholds."""
-    with db_session() as conn:
-        rows, warn_t, crit_t = _build_report_rows(conn, None, None, shortage_only=True)
+    with db_session() as db:
+        rows, warn_t, crit_t = _build_report_rows(db, None, None, shortage_only=True)
+        student_user_ids = {
+            s.get("roll_number"): s.get("user_id")
+            for s in db.find("students", projection={"id": 1, "roll_number": 1, "user_id": 1})
+        }
         dispatched = 0
         for r in rows:
-            stu = conn.execute("SELECT user_id FROM students WHERE roll_number = ?", (r["roll_number"],)).fetchone()
-            if stu:
-                conn.execute(
-                    "INSERT INTO notifications (user_id, target_role, title, message) VALUES (?, 'STUDENT', ?, ?)",
-                    (
-                        stu["user_id"],
-                        f"Attendance {r['status']} Alert ({r['percentage']}%)",
-                        f"Your attendance is currently {r['percentage']}% ({r['attended']}/{r['conducted']}). Required minimum is {warn_t}%.",
-                    ),
+            if r["roll_number"] in student_user_ids:
+                db.insert(
+                    "notifications",
+                    {
+                        "user_id": student_user_ids[r["roll_number"]],
+                        "target_role": "STUDENT",
+                        "title": f"Attendance {r['status']} Alert ({r['percentage']}%)",
+                        "message": f"Your attendance is currently {r['percentage']}% ({r['attended']}/{r['conducted']}). Required minimum is {warn_t}%.",
+                        "is_read": 0,
+                        "created_at": utc_now(),
+                    },
                 )
                 dispatched += 1
-        log_audit(conn, user["id"], user["role"], "DISPATCH_ATTENDANCE_ALERTS", "notifications", str(dispatched))
+        log_audit(db, user["id"], user["role"], "DISPATCH_ATTENDANCE_ALERTS", "notifications", str(dispatched))
     return {"alerts_dispatched": dispatched, "thresholds": {"warning": warn_t, "critical": crit_t}}
 
 
@@ -565,19 +739,20 @@ def release_attendance_session(
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
     """Release (or unrelease) an attendance session so students can view it in their logins."""
-    with db_session() as conn:
-        sess = row_to_dict(conn.execute("SELECT * FROM attendance_sessions WHERE id = ?", (session_id,)).fetchone())
+    with db_session() as db:
+        sess = db.find_one("attendance_sessions", {"id": session_id})
         if not sess:
             raise HTTPException(status_code=404, detail="Attendance session not found.")
         if user["role"] == "FACULTY":
             fac = user.get("faculty_profile")
             if not fac or sess["faculty_id"] != fac["id"]:
                 raise HTTPException(status_code=403, detail="You can only release your own attendance sessions.")
-        conn.execute(
-            "UPDATE attendance_sessions SET is_released = ?, updated_at = ? WHERE id = ?",
-            (int(is_released), utc_now(), session_id),
+        db.update_one(
+            "attendance_sessions",
+            {"id": session_id},
+            {"$set": {"is_released": int(is_released), "updated_at": utc_now()}},
         )
-        log_audit(conn, user["id"], user["role"], "RELEASE_ATTENDANCE_SESSION", "attendance_session", str(session_id), {"is_released": is_released})
+        log_audit(db, user["id"], user["role"], "RELEASE_ATTENDANCE_SESSION", "attendance_session", str(session_id), {"is_released": is_released})
     return {"session_id": session_id, "is_released": is_released}
 
 
@@ -587,18 +762,18 @@ def bulk_release_attendance(
     user: dict = Depends(require_roles("FACULTY", "HOD", "SUPER_ADMIN")),
 ):
     """Release attendance sessions for a section/subject so students can view them."""
-    with db_session() as conn:
-        sql = "UPDATE attendance_sessions SET is_released = ?, updated_at = ? WHERE 1=1"
-        params: list = [int(payload.is_released), utc_now()]
+    with db_session() as db:
+        session_filter: dict = {}
         if payload.section_id is not None:
-            sql += " AND section_id = ?"
-            params.append(payload.section_id)
+            session_filter["section_id"] = payload.section_id
         if payload.subject_id is not None:
-            sql += " AND subject_id = ?"
-            params.append(payload.subject_id)
+            session_filter["subject_id"] = payload.subject_id
         if user["role"] == "FACULTY" and user.get("faculty_profile"):
-            sql += " AND faculty_id = ?"
-            params.append(user["faculty_profile"]["id"])
-        cur = conn.execute(sql, params)
-        log_audit(conn, user["id"], user["role"], "BULK_RELEASE_ATTENDANCE", "attendance_sessions", str(cur.rowcount))
-    return {"updated_sessions": cur.rowcount, "is_released": payload.is_released}
+            session_filter["faculty_id"] = user["faculty_profile"]["id"]
+        updated_sessions = db.update_many(
+            "attendance_sessions",
+            session_filter,
+            {"$set": {"is_released": int(payload.is_released), "updated_at": utc_now()}},
+        )
+        log_audit(db, user["id"], user["role"], "BULK_RELEASE_ATTENDANCE", "attendance_sessions", str(updated_sessions))
+    return {"updated_sessions": updated_sessions, "is_released": payload.is_released}

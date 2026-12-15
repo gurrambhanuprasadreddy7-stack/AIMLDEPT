@@ -1,7 +1,6 @@
 """Public website endpoints: CMS settings, stats, academics, faculty, labs, research, projects, placements, events, gallery, search, contact."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Optional
 
@@ -9,8 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.core.config import settings
-from app.database.db import db_session, row_to_dict, rows_to_dicts, utc_now
+from app.database.db import contains, db_session, utc_now
 
 router = APIRouter(prefix="/public", tags=["Public Website"])
 
@@ -23,31 +21,44 @@ class ContactEnquiryCreate(BaseModel):
     message: str = Field(..., min_length=10, max_length=3000)
 
 
-def _load_settings_map(conn) -> dict:
-    rows = conn.execute("SELECT key, value_json FROM department_settings").fetchall()
-    return {r["key"]: json.loads(r["value_json"]) for r in rows}
+def _load_settings_map(db) -> dict:
+    rows = db.find(
+        "department_settings",
+        projection={"key": 1, "value_json": 1},
+    )
+    return {r["key"]: r["value_json"] for r in rows}
 
 
 @router.get("/overview")
 def get_department_overview():
-    with db_session() as conn:
-        cfg = _load_settings_map(conn)
+    with db_session() as db:
+        cfg = _load_settings_map(db)
         live_counts = {
-            "students_in_db": conn.execute("SELECT COUNT(*) FROM students").fetchone()[0],
-            "faculty_in_db": conn.execute("SELECT COUNT(*) FROM faculty WHERE is_published = 1").fetchone()[0],
-            "publications_in_db": conn.execute("SELECT COUNT(*) FROM research_publications").fetchone()[0],
-            "projects_in_db": conn.execute("SELECT COUNT(*) FROM student_projects").fetchone()[0],
-            "events_in_db": conn.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+            "students_in_db": db.count("students"),
+            "faculty_in_db": db.count("faculty", {"is_published": 1}),
+            "publications_in_db": db.count("research_publications"),
+            "projects_in_db": db.count("student_projects"),
+            "events_in_db": db.count("events"),
         }
-        announcements = rows_to_dicts(
-            conn.execute(
-                "SELECT id, title, body, audience, is_pinned, created_at FROM announcements WHERE audience IN ('ALL', 'PUBLIC') ORDER BY is_pinned DESC, created_at DESC LIMIT 6"
-            ).fetchall()
+        announcements = db.find(
+            "announcements",
+            {"audience": {"$in": ["ALL", "PUBLIC"]}},
+            projection={
+                "id": 1,
+                "title": 1,
+                "body": 1,
+                "audience": 1,
+                "is_pinned": 1,
+                "created_at": 1,
+            },
+            sort=[("is_pinned", -1), ("created_at", -1)],
+            limit=6,
         )
-        upcoming_events = rows_to_dicts(
-            conn.execute(
-                "SELECT * FROM events WHERE status IN ('UPCOMING', 'ONGOING') ORDER BY event_date ASC LIMIT 4"
-            ).fetchall()
+        upcoming_events = db.find(
+            "events",
+            {"status": {"$in": ["UPCOMING", "ONGOING"]}},
+            sort=[("event_date", 1)],
+            limit=4,
         )
     return {
         "settings": cfg,
@@ -59,30 +70,44 @@ def get_department_overview():
 
 @router.get("/academics")
 def get_academics(category: Optional[str] = None, semester: Optional[int] = None, q: Optional[str] = None):
-    with db_session() as conn:
-        cfg = _load_settings_map(conn)
-        sql = "SELECT id, title, category, year_of_study, semester_number, subject_code, description, file_name, created_at FROM academic_documents WHERE is_published = 1 AND is_portal_only = 0"
-        params: list = []
+    with db_session() as db:
+        cfg = _load_settings_map(db)
+        query: dict = {"is_published": 1, "is_portal_only": 0}
         if category:
-            sql += " AND category = ?"
-            params.append(category)
+            query["category"] = category
         if semester is not None:
-            sql += " AND semester_number = ?"
-            params.append(semester)
+            query["semester_number"] = semester
         if q:
-            sql += " AND (title LIKE ? OR subject_code LIKE ? OR description LIKE ?)"
-            like = f"%{q}%"
-            params.extend([like, like, like])
-        sql += " ORDER BY created_at DESC"
-        docs = rows_to_dicts(conn.execute(sql, params).fetchall())
+            query["$or"] = [
+                {"title": contains(q)},
+                {"subject_code": contains(q)},
+                {"description": contains(q)},
+            ]
+        docs = db.find(
+            "academic_documents",
+            query,
+            projection={
+                "id": 1,
+                "title": 1,
+                "category": 1,
+                "year_of_study": 1,
+                "semester_number": 1,
+                "subject_code": 1,
+                "description": 1,
+                "file_name": 1,
+                "created_at": 1,
+            },
+            sort=[("created_at", -1)],
+        )
     return {"program": cfg.get("academics_program", {}), "documents": docs}
 
 
 @router.get("/documents/{doc_id}/download")
 def download_academic_document(doc_id: int):
-    with db_session() as conn:
-        doc = row_to_dict(
-            conn.execute("SELECT * FROM academic_documents WHERE id = ? AND is_published = 1 AND is_portal_only = 0", (doc_id,)).fetchone()
+    with db_session() as db:
+        doc = db.find_one(
+            "academic_documents",
+            {"id": doc_id, "is_published": 1, "is_portal_only": 0},
         )
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -94,52 +119,50 @@ def download_academic_document(doc_id: int):
 
 @router.get("/faculty")
 def list_public_faculty(q: Optional[str] = None):
-    with db_session() as conn:
-        sql = "SELECT * FROM faculty WHERE is_published = 1"
-        params: list = []
+    with db_session() as db:
+        query: dict = {"is_published": 1}
         if q:
-            sql += " AND (name LIKE ? OR designation LIKE ? OR specialization LIKE ?)"
-            like = f"%{q}%"
-            params.extend([like, like, like])
-        sql += " ORDER BY id ASC"
-        rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+            query["$or"] = [
+                {"name": contains(q)},
+                {"designation": contains(q)},
+                {"specialization": contains(q)},
+            ]
+        rows = db.find("faculty", query, sort=[("id", 1)])
     for r in rows:
         for field in ("publications_json", "certifications_json", "achievements_json"):
-            r[field.replace("_json", "")] = json.loads(r.pop(field, "[]"))
+            r[field.replace("_json", "")] = r.pop(field, [])
     return {"faculty": rows}
 
 
 @router.get("/faculty/{faculty_id}")
 def get_faculty_profile(faculty_id: int):
-    with db_session() as conn:
-        row = row_to_dict(
-            conn.execute("SELECT * FROM faculty WHERE id = ? AND is_published = 1", (faculty_id,)).fetchone()
-        )
+    with db_session() as db:
+        row = db.find_one("faculty", {"id": faculty_id, "is_published": 1})
     if not row:
         raise HTTPException(status_code=404, detail="Faculty profile not found.")
     for field in ("publications_json", "certifications_json", "achievements_json"):
-        row[field.replace("_json", "")] = json.loads(row.pop(field, "[]"))
+        row[field.replace("_json", "")] = row.pop(field, [])
     return row
 
 
 @router.get("/laboratories")
 def list_laboratories():
-    with db_session() as conn:
-        rows = rows_to_dicts(conn.execute("SELECT * FROM laboratories ORDER BY id ASC").fetchall())
+    with db_session() as db:
+        rows = db.find("laboratories", sort=[("id", 1)])
     for r in rows:
         for field in ("equipment_json", "software_json", "experiments_json", "outcomes_json"):
-            r[field.replace("_json", "")] = json.loads(r.pop(field, "[]"))
+            r[field.replace("_json", "")] = r.pop(field, [])
     return {"laboratories": rows}
 
 
 @router.get("/laboratories/{slug}")
 def get_laboratory(slug: str):
-    with db_session() as conn:
-        row = row_to_dict(conn.execute("SELECT * FROM laboratories WHERE slug = ?", (slug,)).fetchone())
+    with db_session() as db:
+        row = db.find_one("laboratories", {"slug": slug})
     if not row:
         raise HTTPException(status_code=404, detail="Laboratory not found.")
     for field in ("equipment_json", "software_json", "experiments_json", "outcomes_json"):
-        row[field.replace("_json", "")] = json.loads(row.pop(field, "[]"))
+        row[field.replace("_json", "")] = row.pop(field, [])
     return row
 
 
@@ -156,31 +179,31 @@ def list_research(domain: Optional[str] = None):
         "Robotics",
         "Intelligent Automation",
     ]
-    with db_session() as conn:
-        sql = "SELECT * FROM research_publications"
-        params: list = []
+    with db_session() as db:
+        query: dict = {}
         if domain:
-            sql += " WHERE domain = ?"
-            params.append(domain)
-        sql += " ORDER BY year DESC, id DESC"
-        pubs = rows_to_dicts(conn.execute(sql, params).fetchall())
+            query["domain"] = domain
+        pubs = db.find("research_publications", query, sort=[("year", -1), ("id", -1)])
     return {"domains": domains, "publications": pubs}
 
 
 @router.get("/projects")
 def list_student_projects():
-    with db_session() as conn:
-        rows = rows_to_dicts(conn.execute("SELECT * FROM student_projects ORDER BY id DESC").fetchall())
+    with db_session() as db:
+        rows = db.find("student_projects", sort=[("id", -1)])
     for r in rows:
-        r["technologies"] = json.loads(r.pop("technologies_json", "[]"))
-        r["team_members"] = json.loads(r.pop("team_members_json", "[]"))
+        r["technologies"] = r.pop("technologies_json", [])
+        r["team_members"] = r.pop("team_members_json", [])
     return {"projects": rows}
 
 
 @router.get("/placements")
 def list_placements():
-    with db_session() as conn:
-        records = rows_to_dicts(conn.execute("SELECT * FROM placement_records ORDER BY academic_year DESC, id DESC").fetchall())
+    with db_session() as db:
+        records = db.find(
+            "placement_records",
+            sort=[("academic_year", -1), ("id", -1)],
+        )
     return {
         "records": records,
         "training_tracks": [
@@ -195,68 +218,90 @@ def list_placements():
 
 @router.get("/events")
 def list_events(status: Optional[str] = None, category: Optional[str] = None):
-    with db_session() as conn:
-        sql = "SELECT * FROM events WHERE 1=1"
-        params: list = []
+    with db_session() as db:
+        query: dict = {}
         if status:
-            sql += " AND status = ?"
-            params.append(status.upper())
+            query["status"] = status.upper()
         if category:
-            sql += " AND category = ?"
-            params.append(category)
-        sql += " ORDER BY event_date DESC"
-        rows = rows_to_dicts(conn.execute(sql, params).fetchall())
-        announcements = rows_to_dicts(
-            conn.execute("SELECT * FROM announcements WHERE audience IN ('ALL', 'PUBLIC') ORDER BY is_pinned DESC, created_at DESC").fetchall()
+            query["category"] = category
+        rows = db.find("events", query, sort=[("event_date", -1)])
+        announcements = db.find(
+            "announcements",
+            {"audience": {"$in": ["ALL", "PUBLIC"]}},
+            sort=[("is_pinned", -1), ("created_at", -1)],
         )
     for r in rows:
-        r["photos"] = json.loads(r.pop("photos_json", "[]"))
+        r["photos"] = r.pop("photos_json", [])
     return {"events": rows, "announcements": announcements}
 
 
 @router.get("/gallery")
 def list_gallery(category: Optional[str] = None, media_type: Optional[str] = None):
-    with db_session() as conn:
-        sql = "SELECT * FROM gallery_items WHERE 1=1"
-        params: list = []
+    with db_session() as db:
+        query: dict = {}
         if category:
-            sql += " AND category = ?"
-            params.append(category)
+            query["category"] = category
         if media_type:
-            sql += " AND media_type = ?"
-            params.append(media_type.upper())
-        sql += " ORDER BY created_at DESC, id DESC"
-        items = rows_to_dicts(conn.execute(sql, params).fetchall())
+            query["media_type"] = media_type.upper()
+        items = db.find(
+            "gallery_items",
+            query,
+            sort=[("created_at", -1), ("id", -1)],
+        )
     return {"items": items}
 
 
 @router.get("/search")
 def global_public_search(q: str = Query(..., min_length=2)):
-    like = f"%{q}%"
-    with db_session() as conn:
-        faculty = rows_to_dicts(
-            conn.execute("SELECT id, name, designation FROM faculty WHERE is_published = 1 AND (name LIKE ? OR specialization LIKE ?) LIMIT 5", (like, like)).fetchall()
+    with db_session() as db:
+        faculty = db.find(
+            "faculty",
+            {
+                "is_published": 1,
+                "$or": [{"name": contains(q)}, {"specialization": contains(q)}],
+            },
+            projection={"id": 1, "name": 1, "designation": 1},
+            limit=5,
         )
-        labs = rows_to_dicts(
-            conn.execute("SELECT slug, name FROM laboratories WHERE name LIKE ? OR introduction LIKE ? LIMIT 5", (like, like)).fetchall()
+        labs = db.find(
+            "laboratories",
+            {"$or": [{"name": contains(q)}, {"introduction": contains(q)}]},
+            projection={"slug": 1, "name": 1},
+            limit=5,
         )
-        docs = rows_to_dicts(
-            conn.execute("SELECT id, title, category FROM academic_documents WHERE is_published = 1 AND (title LIKE ? OR subject_code LIKE ?) LIMIT 5", (like, like)).fetchall()
+        docs = db.find(
+            "academic_documents",
+            {
+                "is_published": 1,
+                "$or": [{"title": contains(q)}, {"subject_code": contains(q)}],
+            },
+            projection={"id": 1, "title": 1, "category": 1},
+            limit=5,
         )
-        events = rows_to_dicts(
-            conn.execute("SELECT id, title, category, event_date FROM events WHERE title LIKE ? OR description LIKE ? LIMIT 5", (like, like)).fetchall()
+        events = db.find(
+            "events",
+            {"$or": [{"title": contains(q)}, {"description": contains(q)}]},
+            projection={"id": 1, "title": 1, "category": 1, "event_date": 1},
+            limit=5,
         )
     return {"query": q, "faculty": faculty, "laboratories": labs, "documents": docs, "events": events}
 
 
 @router.post("/contact", status_code=201)
 def submit_contact_enquiry(payload: ContactEnquiryCreate):
-    with db_session() as conn:
-        cur = conn.execute(
-            "INSERT INTO contact_enquiries (name, email, phone, subject, message) VALUES (?, ?, ?, ?, ?)",
-            (payload.name.strip(), payload.email.strip(), payload.phone.strip(), payload.subject.strip(), payload.message.strip()),
+    with db_session() as db:
+        eid = db.insert(
+            "contact_enquiries",
+            {
+                "name": payload.name.strip(),
+                "email": payload.email.strip(),
+                "phone": payload.phone.strip(),
+                "subject": payload.subject.strip(),
+                "message": payload.message.strip(),
+                "status": "NEW",
+                "created_at": utc_now(),
+            },
         )
-        eid = cur.lastrowid
     return {"id": eid, "message": "Your enquiry has been received by the Department of AI&ML."}
 
 
@@ -264,17 +309,23 @@ def submit_contact_enquiry(payload: ContactEnquiryCreate):
 def list_active_important_announcements():
     """Returns active important announcements whose scheduled end date (expires_at) has not passed."""
     now = utc_now()
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT id, title, body, audience, expires_at, created_at
-                FROM announcements
-                WHERE is_important = 1
-                  AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)
-                ORDER BY is_pinned DESC, id DESC
-                """,
-                (now,),
-            ).fetchall()
+    with db_session() as db:
+        rows = db.find(
+            "announcements",
+            {"is_important": 1},
+            projection={
+                "id": 1,
+                "title": 1,
+                "body": 1,
+                "audience": 1,
+                "expires_at": 1,
+                "created_at": 1,
+            },
+            sort=[("is_pinned", -1), ("id", -1)],
         )
+    rows = [
+        row
+        for row in rows
+        if row.get("expires_at") in (None, "") or row["expires_at"] >= now
+    ]
     return {"announcements": rows}

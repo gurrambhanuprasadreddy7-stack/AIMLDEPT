@@ -9,18 +9,16 @@ The importer is deliberately strict and never overwrites an existing account:
 5. Valid rows receive a random temporary password, a hashed password, and
    ``must_change_password = 1``.
 
-Only password hashes are written to SQLite. The plain-text temporary passwords
+Only password hashes are written to MongoDB. The plain-text temporary passwords
 are returned to the caller in memory so the route can create a one-time CSV.
 """
 from __future__ import annotations
 
 import csv
 import io
-import json
 import logging
 import os
 import re
-import sqlite3
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -31,7 +29,7 @@ from openpyxl import load_workbook
 
 from app.core.config import settings
 from app.core.security import generate_temporary_password, hash_password
-from app.database.db import log_audit, utc_now
+from app.database.db import Database, DuplicateKeyError, log_audit, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -303,8 +301,13 @@ def _validate_text(
     return text
 
 
+def _ci_exact(value: str) -> dict[str, str]:
+    """Case-insensitive exact-match filter (replaces ``COLLATE NOCASE``)."""
+    return {"$regex": f"^{re.escape(value)}$", "$options": "i"}
+
+
 def validate_student_rows(
-    conn: sqlite3.Connection,
+    conn: Database,
     rows: list[ParsedRow],
 ) -> tuple[list[PreparedStudent], list[RowReport]]:
     """Validate every row and return prepared inserts plus a row-by-row report."""
@@ -410,18 +413,18 @@ def validate_student_rows(
 
         # Existing data is never overwritten. Roll number, username, and email
         # are all checked case-insensitively.
-        existing_roll = conn.execute(
-            "SELECT 1 FROM students WHERE roll_number = ? COLLATE NOCASE LIMIT 1",
-            (roll_number,),
-        ).fetchone()
-        existing_user = conn.execute(
-            """
-            SELECT 1 FROM users
-            WHERE LOWER(email) = ? OR (username IS NOT NULL AND LOWER(username) = ?)
-            LIMIT 1
-            """,
-            (email, username),
-        ).fetchone()
+        existing_roll = conn.exists(
+            "students", {"roll_number": _ci_exact(roll_number)}
+        )
+        existing_user = conn.exists(
+            "users",
+            {
+                "$or": [
+                    {"email": _ci_exact(email)},
+                    {"username": _ci_exact(username)},
+                ]
+            },
+        )
         skip_reasons: list[str] = []
         if existing_roll:
             skip_reasons.append(f"Roll number '{roll_number}' is already registered.")
@@ -468,35 +471,50 @@ def _hash_credentials(count: int) -> list[tuple[str, str]]:
 
 
 def _resolve_section_id(
-    conn: sqlite3.Connection, section: str, cache: dict[str, Optional[int]]
+    conn: Database, section: str, cache: dict[str, Optional[int]]
 ) -> Optional[int]:
     key = section.strip().lower()
     if key in cache:
         return cache[key]
-    rows = conn.execute(
-        """
-        SELECT id FROM sections
-        WHERE LOWER(name) = ? OR LOWER(name) = LOWER(?)
-        """,
-        (key, f"Section {section.strip()}"),
-    ).fetchall()
+    candidates = {key, f"section {section.strip()}".lower()}
+    rows = conn.find(
+        "sections",
+        {"$or": [{"name": _ci_exact(value)} for value in candidates]},
+        projection={"id": 1},
+    )
     # The roster has no semester information, so only link the normalized
     # section_id when the label identifies exactly one section. The plain text
     # ``students.section`` value is always stored regardless.
-    ids = {int(row["id"]) for row in rows}
+    ids = {int(row["id"]) for row in rows if row.get("id") is not None}
     value = ids.pop() if len(ids) == 1 else None
     cache[key] = value
     return value
 
 
+def _rollback_imported_user(conn: Database, user_id: Optional[int]) -> None:
+    """Compensate a partially-created import row (MongoDB has no savepoints).
+
+    The importer creates the ``users`` document first and then its ``students``
+    document. If the second write (or any later step) fails, delete both so the
+    row is rolled back cleanly.
+    """
+    if user_id is None:
+        return
+    try:
+        conn.delete_many("students", {"user_id": user_id})
+        conn.delete_one("users", {"id": user_id})
+    except Exception:
+        logger.exception("Failed to roll back bulk student user %s", user_id)
+
+
 def process_student_import(
-    conn: sqlite3.Connection,
+    conn: Database,
     admin_user: dict[str, Any],
     filename: str,
     raw: bytes,
     ip_address: str = "",
 ) -> ImportResult:
-    """Run the complete import inside the caller's database transaction."""
+    """Run the complete import using ordered writes with compensating deletes."""
     safe_filename = Path(filename or "students").name[:200]
     parsed_rows = parse_student_file(safe_filename, raw)
     prepared, reports = validate_student_rows(conn, parsed_rows)
@@ -508,45 +526,46 @@ def process_student_import(
 
     for student, (temporary_password, password_hash) in zip(prepared, hashes):
         report = report_by_row[student.row_number]
+        user_id: Optional[int] = None
         try:
-            conn.execute("SAVEPOINT student_import_row")
-            cursor = conn.execute(
-                """
-                INSERT INTO users
-                  (email, username, full_name, password_hash, role, is_active,
-                   must_change_password, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'STUDENT', 1, 1, ?, ?)
-                """,
-                (
-                    student.email,
-                    student.username,
-                    student.name,
-                    password_hash,
-                    utc_now(),
-                    utc_now(),
-                ),
+            now = utc_now()
+            user_id = conn.insert(
+                "users",
+                {
+                    "email": student.email,
+                    "username": student.username,
+                    "full_name": student.name,
+                    "password_hash": password_hash,
+                    "role": "STUDENT",
+                    "is_active": 1,
+                    "must_change_password": 1,
+                    "password_changed_at": None,
+                    "token_version": 0,
+                    "phone": "",
+                    "avatar_url": "",
+                    "last_login_at": None,
+                    "created_at": now,
+                    "updated_at": now,
+                },
             )
-            user_id = cursor.lastrowid
             section_id = _resolve_section_id(conn, student.section, section_cache)
-            conn.execute(
-                """
-                INSERT INTO students
-                  (user_id, roll_number, department, section, section_id, batch_year,
-                   created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    student.roll_number,
-                    student.department,
-                    student.section,
-                    section_id,
-                    student.batch_year,
-                    utc_now(),
-                    utc_now(),
-                ),
+            conn.insert(
+                "students",
+                {
+                    "user_id": user_id,
+                    "roll_number": student.roll_number,
+                    "department": student.department,
+                    "section": student.section,
+                    "section_id": section_id,
+                    "batch_year": student.batch_year,
+                    "academic_year_id": None,
+                    "semester_id": None,
+                    "cgpa": 0.0,
+                    "mentor_faculty_id": None,
+                    "created_at": utc_now(),
+                    "updated_at": utc_now(),
+                },
             )
-            conn.execute("RELEASE SAVEPOINT student_import_row")
             report.status = "created"
             report.message = (
                 "Student account created. The temporary password is in the "
@@ -558,17 +577,15 @@ def process_student_import(
                     "temporary_password": temporary_password,
                 }
             )
-        except sqlite3.IntegrityError:
-            conn.execute("ROLLBACK TO SAVEPOINT student_import_row")
-            conn.execute("RELEASE SAVEPOINT student_import_row")
+        except DuplicateKeyError:
+            _rollback_imported_user(conn, user_id)
             report.status = "error"
             report.message = (
                 "The account could not be created because a unique field "
                 "conflicts with an existing record."
             )
         except Exception:
-            conn.execute("ROLLBACK TO SAVEPOINT student_import_row")
-            conn.execute("RELEASE SAVEPOINT student_import_row")
+            _rollback_imported_user(conn, user_id)
             logger.exception(
                 "Failed to create bulk student row %s (roll=%s)",
                 student.row_number,
@@ -582,25 +599,20 @@ def process_student_import(
     error_count = sum(1 for report in reports if report.status == "error")
     report_payload = [report.to_dict() for report in reports]
 
-    cursor = conn.execute(
-        """
-        INSERT INTO student_import_batches
-          (uploaded_by, original_filename, total_rows, created_count, skipped_count,
-           error_count, report_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            admin_user["id"],
-            safe_filename,
-            len(reports),
-            created_count,
-            skipped_count,
-            error_count,
-            json.dumps(report_payload, ensure_ascii=False),
-            utc_now(),
-        ),
+    batch_id = conn.insert(
+        "student_import_batches",
+        {
+            "uploaded_by": admin_user["id"],
+            "original_filename": safe_filename,
+            "total_rows": len(reports),
+            "created_count": created_count,
+            "skipped_count": skipped_count,
+            "error_count": error_count,
+            "report_json": report_payload,
+            "credentials_downloaded_at": None,
+            "created_at": utc_now(),
+        },
     )
-    batch_id = int(cursor.lastrowid)
     log_audit(
         conn,
         admin_user["id"],

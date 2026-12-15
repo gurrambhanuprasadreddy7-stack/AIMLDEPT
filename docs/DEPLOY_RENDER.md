@@ -4,18 +4,21 @@ This guide deploys the platform as two Render services:
 
 | Service | What it runs | URL |
 | --- | --- | --- |
-| `vemu-aiml-api` | FastAPI backend, SQLite database, uploads (coding disabled) | `https://vemu-aiml-api.onrender.com` |
+| `vemu-aiml-api` | FastAPI backend, MongoDB Atlas database, uploads/backups on disk (coding disabled) | `https://vemu-aiml-api.onrender.com` |
 | `vemu-aiml-web` | React/Vite frontend built and served from Render's CDN | `https://vemu-aiml-web.onrender.com` |
 
-The API stores its SQLite database and uploaded files on a **persistent disk**
-mounted at `/var/data`. The frontend is a free static site that calls the API
-cross-origin, so the backend CORS list is pinned to the frontend URL.
+The API stores its data in **MongoDB Atlas** and keeps uploaded files and backup
+archives on a **persistent disk** mounted at `/var/data`. The frontend is a free
+static site that calls the API cross-origin, so the backend CORS list is pinned
+to the frontend URL.
 
-> **Cost:** persistent disks require a paid instance. The Blueprint uses the
-> `0.5c-512mb` plan (about **$7/month**) plus a **1 GB disk** (about $0.25/month).
-> The static site is free. Render free web services cannot attach disks, and
-> their filesystem is wiped on every restart/spin-down, so a free instance would
-> lose the database, admin account, and uploads.
+> **Cost:** MongoDB Atlas offers a free M0 cluster that is sufficient for a
+> single department. The persistent disk for uploads and backups requires a paid
+> Render instance: the Blueprint uses the `0.5c-512mb` plan (about **$7/month**)
+> plus a **1 GB disk** (about $0.25/month). The static site is free. Render free
+> web services cannot attach disks and their filesystem is wiped on every
+> restart/spin-down, so a free instance would lose uploaded files and backup
+> archives (the MongoDB database in Atlas survives independently).
 
 ## 1. One-click Blueprint deploy
 
@@ -25,10 +28,16 @@ Sign in to [Render](https://dashboard.render.com) with GitHub, then use:
 
 Or manually:
 
-1. Dashboard → **New** → **Blueprint**.
-2. Connect the GitHub repo `gurrambhanuprasadreddy957-svg/vemu-AI-ML`.
-3. Review the two services and the 1 GB disk, then click **Apply**.
-4. Wait for both builds to finish (API roughly 2–4 minutes, static site 1–2).
+1. Create a **MongoDB Atlas** cluster (free M0 is fine), a database user, and
+   allow Render to connect under **Network Access** (Render outbound IPs are
+   dynamic, so allow `0.0.0.0/0` or your static egress range). Copy the
+   `mongodb+srv://...` connection string.
+2. Dashboard → **New** → **Blueprint**.
+3. Connect the GitHub repo `gurrambhanuprasadreddy957-svg/vemu-AI-ML`.
+4. When prompted for `MONGODB_URI`, paste the Atlas connection string (include
+   a database name or rely on `MONGODB_DB=vemu_aiml`).
+5. Review the two services and the 1 GB disk, then click **Apply**.
+6. Wait for both builds to finish (API roughly 2–4 minutes, static site 1–2).
 
 The Blueprint is [`render.yaml`](../render.yaml). It generates `JWT_SECRET_KEY`,
 `ADMIN_SETUP_TOKEN`, and `EXECUTOR_SHARED_SECRET` automatically.
@@ -100,13 +109,17 @@ private network with `EXECUTOR_SERVICE_URL` and a matching
 
 | Item | Location |
 | --- | --- |
-| SQLite database | `/var/data/vemu_aiml.db` |
+| MongoDB database | MongoDB Atlas cluster, database `vemu_aiml` (`MONGODB_URI` / `MONGODB_DB`) |
 | Uploaded documents/images | `/var/data/uploads/` |
+| Backup archives | `/var/data/backups/` |
 | Disk snapshots | Render **Disk** page, daily, retained 7 days |
 | Logs | Render **Logs** page |
 
-Render's daily snapshots restore the **entire disk**. Before relying on them,
-take an application-level backup from the Render **Shell** (paid services only):
+Render's daily snapshots restore the **entire disk** (uploads and backup
+archives). The MongoDB database lives in Atlas and is protected separately:
+enable Atlas backups/snapshots for your cluster tier and take an
+application-level backup (database snapshot + uploads) from the Render **Shell**
+(paid services only):
 
 ```bash
 cd /opt/render/project/src/backend
@@ -120,6 +133,10 @@ then delete local copies from the disk. Restore only while the service is stoppe
 ```bash
 python backup_cli.py restore /var/data/backups/vemu-backup-YYYYMMDD-HHMMSS.zip --force
 ```
+
+Restore validates the archive, saves a `pre-restore-*.json` snapshot of the
+existing MongoDB database in `BACKUP_DIR`, replaces the collections, and keeps
+the previous uploads as `uploads.pre-restore`.
 
 Uploads are limited by `MAX_UPLOAD_MB` (default 15 MB). Disk size can be
 increased later but **not decreased**.
@@ -139,7 +156,8 @@ before starting the new one, so expect a few seconds of downtime during a deploy
 | `ENVIRONMENT` | `production` (disables API docs) |
 | `PYTHON_VERSION` | `3.12.9` |
 | `TRUST_PROXY_HEADERS` | `true` (Render forwards `X-Forwarded-For`) |
-| `SQLITE_PATH` | `/var/data/vemu_aiml.db` |
+| `MONGODB_URI` | MongoDB Atlas connection string (secret, set in the Dashboard) |
+| `MONGODB_DB` | `vemu_aiml` |
 | `UPLOAD_DIR` | `/var/data/uploads` |
 | `CORS_ORIGINS` | Frontend origin(s), comma-separated |
 | `JWT_SECRET_KEY` | Generated by the Blueprint |
@@ -152,8 +170,9 @@ before starting the new one, so expect a few seconds of downtime during a deploy
 | `RATE_LIMIT_PER_MINUTE` | Default `120`. Raise it if an entire campus shares one NAT IP. |
 | `MAX_UPLOAD_MB` | Default `15` |
 
-Do not add `DATABASE_URL` expecting PostgreSQL support: the data layer is still
-SQLite only (see the README's database status section).
+The backend uses MongoDB exclusively. `MONGODB_URI` must be a valid
+`mongodb://` or `mongodb+srv://` connection string, and `MONGODB_DB` names the
+database to use.
 
 ## 9. Troubleshooting
 
@@ -162,21 +181,22 @@ SQLite only (see the README's database status section).
 | Build fails during `pip install` | Render build logs; pin `PYTHON_VERSION=3.12.9`; confirm `backend/requirements.txt` |
 | Build fails during `npm ci` | `frontend/package-lock.json` must be committed and in sync with `package.json` |
 | Deploy passes but health check fails | API logs; `uvicorn app.main:app` must bind `0.0.0.0` and `$PORT`; `/health` must return 200 |
+| Health check says database `unavailable` | Check `MONGODB_URI` credentials (URL-encode special characters), that the cluster is running, and that Atlas Network Access permits Render |
 | CORS error in the browser | `CORS_ORIGINS` must exactly match the browsed frontend origin, including `https://` and custom domains |
 | Uploaded images 404 | `VITE_API_BASE_URL` must point at the API; rebuild the static site after changing it |
 | 502 on the first request | Cold start or a crashed instance; open the API logs |
-| "database is locked" | Keep one API instance and `--workers 1`; never scale a disk-backed SQLite service |
 | Setup says admin already exists | The first Super Admin was already created; use `/login` |
 | Coding submissions return `503` | Coding is disabled on Render; deploy the Docker executor on a VPS and enable it |
 
 ## 10. Production checklist
 
-- [ ] Both services deployed and the API `/health` returns 200.
+- [ ] Both services deployed and the API `/health` returns 200 with `"database": "ok"`.
 - [ ] First Super Admin created; `ADMIN_SETUP_TOKEN` rotated afterwards.
 - [ ] `JWT_SECRET_KEY` and `EXECUTOR_SHARED_SECRET` are the generated values.
 - [ ] `CORS_ORIGINS` lists only real frontend origins.
-- [ ] Disk mounted at `/var/data`; database and uploads survive a redeploy.
-- [ ] Daily snapshot and an external `backup_cli.py` archive tested.
+- [ ] MongoDB Atlas cluster reachable from Render, with backups/snapshots enabled.
+- [ ] Disk mounted at `/var/data`; uploads and backup archives survive a redeploy.
+- [ ] Atlas backup/snapshot and an external `backup_cli.py` archive tested.
 - [ ] `EXECUTOR_SANDBOX=disabled` and `CODING_EXECUTION_ENABLED=false`, or a
       Docker executor configured on a VPS.
 - [ ] Placeholder faculty, labs, statistics, and placement data replaced with

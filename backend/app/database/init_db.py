@@ -1,7 +1,7 @@
 """
-Database initialization and baseline bootstrap script.
+MongoDB initialization and baseline bootstrap script.
 
-The default initialization is a clean install: only schema, roles, department
+The default initialization is a clean install: only indexes, roles, department
 settings, academic scaffolding, and editable public-site placeholders are
 created. No demo users, faculty, students, sample questions, or coding problems
 are inserted. Test fixtures are created only when the automated test suite passes
@@ -9,14 +9,13 @@ explicit test-only arguments.
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.core.security import hash_password
-from app.database.db import db_session, init_schema, utc_now
+from app.database.db import Database, db_session, init_schema, utc_now
 
 MCQ_CATEGORIES = [
     ("Quantitative Aptitude", "Aptitude"),
@@ -126,9 +125,8 @@ DEFAULT_LABS = [
 ]
 
 
-def _seed_sample_mcqs(conn, cat_map: dict[str, int]) -> None:
-    existing = conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
-    if existing > 0:
+def _seed_sample_mcqs(db: Database, cat_map: dict[str, int]) -> None:
+    if db.count("questions") > 0:
         return
     # 30 verified foundational computer science & aptitude questions for placement practice
     sample_questions = [
@@ -163,19 +161,31 @@ def _seed_sample_mcqs(conn, cat_map: dict[str, int]) -> None:
         ("Machine Learning", "Which technique helps prevent overfitting in linear regression by adding an L2 penalty on weights?", "Ridge Regression", "K-Means Clustering", "PCA", "Apriori", "A", "Ridge regression adds an L2 regularization term to shrink weights.", "MEDIUM"),
         ("Machine Learning", "What metric is the harmonic mean of Precision and Recall?", "Accuracy", "AUC-ROC", "F1-Score", "MSE", "C", "F1-Score = 2 * (Precision * Recall) / (Precision + Recall).", "EASY"),
     ]
-    for cat_name, stmt, a, b, c, d, corr, expl, diff in sample_questions:
-        conn.execute(
-            """
-            INSERT INTO questions (category_id, statement, option_a, option_b, option_c, option_d, correct_option, explanation, difficulty, marks, negative_marks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0.25)
-            """,
-            (cat_map[cat_name], stmt, a, b, c, d, corr, expl, diff),
-        )
+    db.insert_many(
+        "questions",
+        [
+            {
+                "category_id": cat_map[cat_name],
+                "statement": stmt,
+                "option_a": a,
+                "option_b": b,
+                "option_c": c,
+                "option_d": d,
+                "correct_option": corr,
+                "explanation": expl,
+                "difficulty": diff,
+                "marks": 1.0,
+                "negative_marks": 0.25,
+                "created_by": None,
+                "created_at": utc_now(),
+            }
+            for cat_name, stmt, a, b, c, d, corr, expl, diff in sample_questions
+        ],
+    )
 
 
-def _seed_sample_coding_problems(conn) -> None:
-    existing = conn.execute("SELECT COUNT(*) FROM coding_problems").fetchone()[0]
-    if existing > 0:
+def _seed_sample_coding_problems(db: Database) -> None:
+    if db.count("coding_problems") > 0:
         return
     problems = [
         {
@@ -225,50 +235,109 @@ def _seed_sample_coding_problems(conn) -> None:
         },
     ]
 
-    for p in problems:
-        cur = conn.execute(
-            """
-            INSERT INTO coding_problems (title, slug, category, difficulty, description, input_format, output_format, constraints, total_marks, partial_marking, starter_code_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """,
-            (
-                p["title"],
-                p["slug"],
-                p["category"],
-                p["difficulty"],
-                p["description"],
-                p["input_format"],
-                p["output_format"],
-                p["constraints"],
-                p["total_marks"],
-                json.dumps(p["starter_code"]),
-            ),
+    for problem in problems:
+        pid = db.insert(
+            "coding_problems",
+            {
+                "title": problem["title"],
+                "slug": problem["slug"],
+                "category": problem["category"],
+                "difficulty": problem["difficulty"],
+                "description": problem["description"],
+                "input_format": problem["input_format"],
+                "output_format": problem["output_format"],
+                "constraints": problem["constraints"],
+                "allowed_languages_json": ["c", "python", "java"],
+                "time_limit_seconds": 2.0,
+                "memory_limit_mb": 256,
+                "total_marks": problem["total_marks"],
+                "partial_marking": 1,
+                "starter_code_json": problem["starter_code"],
+                "created_by": None,
+                "created_at": utc_now(),
+            },
         )
-        pid = cur.lastrowid
-        for idx, (inp, out, is_sample, marks) in enumerate(p["test_cases"]):
-            conn.execute(
-                """
-                INSERT INTO coding_test_cases (problem_id, input_data, expected_output, is_sample, marks, order_index)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (pid, inp, out, is_sample, marks, idx),
+        for idx, (inp, out, is_sample, marks) in enumerate(problem["test_cases"]):
+            db.insert(
+                "coding_test_cases",
+                {
+                    "problem_id": pid,
+                    "input_data": inp,
+                    "expected_output": out,
+                    "is_sample": is_sample,
+                    "marks": marks,
+                    "order_index": idx,
+                },
             )
 
 
+def _ensure_user(db: Database, email: str, name: str, password: str, role: str) -> int:
+    existing = db.find_one("users", {"email": email}, projection={"id": 1})
+    if existing:
+        return int(existing["id"])
+    return db.insert(
+        "users",
+        {
+            "email": email,
+            "username": None,
+            "full_name": name,
+            "password_hash": hash_password(password),
+            "role": role,
+            "is_active": 1,
+            "must_change_password": 0,
+            "password_changed_at": None,
+            "token_version": 0,
+            "phone": "",
+            "avatar_url": "",
+            "last_login_at": None,
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
+        },
+    )
+
+
+def _ensure_faculty(db: Database, user_id: int | None, code: str, email: str, name: str, **overrides) -> int:
+    existing = db.find_one("faculty", {"employee_code": code}, projection={"id": 1})
+    if existing:
+        return int(existing["id"])
+    doc = {
+        "user_id": user_id,
+        "employee_code": code,
+        "name": name,
+        "designation": overrides.get("designation", "Assistant Professor"),
+        "qualifications": overrides.get("qualifications", "[Update Qualification]"),
+        "specialization": overrides.get("specialization", ""),
+        "experience_years": overrides.get("experience_years", 0),
+        "email": email,
+        "photo_url": "",
+        "research_interests": "",
+        "publications_json": [],
+        "certifications_json": [],
+        "achievements_json": [],
+        "bio": "",
+        "is_placeholder": 1,
+        "is_portal_only": 0,
+        "is_published": overrides.get("is_published", 1),
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+    }
+    return db.insert("faculty", doc)
+
+
 def initialize_database(
-    db_path: str | None = None,
+    db_name: str | None = None,
     *,
     test_accounts: bool = False,
     test_content: bool = False,
 ) -> None:
-    """Create the schema and the baseline records required to run the platform.
+    """Create indexes and the baseline records required to run the platform.
 
     The default is a clean installation. Test accounts, demo faculty/students and
     sample MCQ/coding banks are opt-in fixtures for the automated test suite and
     are never created by the application startup path.
     """
-    init_schema(db_path)
-    with db_session(db_path) as conn:
+    init_schema(db_name)
+    with db_session(db_name) as db:
         # Roles
         roles = [
             ("SUPER_ADMIN", "Complete system, website CMS, and RBAC administration", ["*"]),
@@ -278,71 +347,72 @@ def initialize_database(
             ("PLACEMENT_COORDINATOR", "Placement assessments, coding exams, mock tests, analytics", ["exams:write", "coding:write", "placements:write", "analytics:read"]),
         ]
         for name, desc, perms in roles:
-            conn.execute(
-                "INSERT OR IGNORE INTO roles (name, description, permissions_json) VALUES (?, ?, ?)",
-                (name, desc, json.dumps(perms)),
+            db.upsert(
+                "roles",
+                {"name": name},
+                {"name": name, "description": desc, "permissions_json": perms, "created_at": utc_now()},
             )
 
         # Department settings (only insert if missing)
         for key, val in DEFAULT_DEPARTMENT_SETTINGS.items():
-            conn.execute(
-                "INSERT OR IGNORE INTO department_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
-                (key, json.dumps(val), utc_now()),
+            db.upsert(
+                "department_settings",
+                {"key": key},
+                {"key": key, "value_json": val, "updated_at": utc_now()},
             )
 
         # Academic structure
-        conn.execute(
-            "INSERT OR IGNORE INTO academic_years (label, is_current, start_date, end_date) VALUES ('2026-2027', 1, '2026-07-01', '2027-05-31')"
+        ay_id = db.upsert(
+            "academic_years",
+            {"label": "2026-2027"},
+            {"label": "2026-2027", "is_current": 1, "start_date": "2026-07-01", "end_date": "2027-05-31", "created_at": utc_now()},
         )
-        ay_id = conn.execute("SELECT id FROM academic_years WHERE label = '2026-2027'").fetchone()["id"]
-
         for sem_num in range(1, 9):
-            conn.execute(
-                "INSERT OR IGNORE INTO semesters (academic_year_id, semester_number, label, is_active) VALUES (?, ?, ?, 1)",
-                (ay_id, sem_num, f"Semester {sem_num}"),
+            db.upsert(
+                "semesters",
+                {"academic_year_id": ay_id, "semester_number": sem_num},
+                {"academic_year_id": ay_id, "semester_number": sem_num, "label": f"Semester {sem_num}", "is_active": 1},
             )
-        sem5_id = conn.execute(
-            "SELECT id FROM semesters WHERE academic_year_id = ? AND semester_number = 5",
-            (ay_id,),
-        ).fetchone()["id"]
+        sem5 = db.find_one("semesters", {"academic_year_id": ay_id, "semester_number": 5}, projection={"id": 1})
+        sem5_id = int(sem5["id"])
         for sec in ("Section A", "Section B"):
-            conn.execute(
-                "INSERT OR IGNORE INTO sections (semester_id, name, capacity) VALUES (?, ?, 60)",
-                (sem5_id, sec),
+            db.upsert(
+                "sections",
+                {"semester_id": sem5_id, "name": sec},
+                {"semester_id": sem5_id, "name": sec, "capacity": 60},
             )
 
         # Laboratories (editable placeholders — no fabricated equipment claims)
         for slug, name in DEFAULT_LABS:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO laboratories (slug, name, introduction, equipment_json, software_json, experiments_json, outcomes_json, photo_url, is_placeholder)
-                VALUES (?, ?, ?, ?, ?, ?, ?, '', 1)
-                """,
-                (
-                    slug,
-                    name,
-                    f"[Editable Placeholder] Official overview for the {name} at VEMU Institute of Technology (update via Admin CMS).",
-                    json.dumps(["[Editable Placeholder] Add verified workstation/hardware specifications."]),
-                    json.dumps(["Python 3", "GCC / Java JDK", "[Editable Placeholder] Add verified installed toolchains."]),
-                    json.dumps(["[Editable Placeholder] Add syllabus-aligned laboratory experiments."]),
-                    json.dumps(["Hands-on proficiency aligned with B.Tech AI&ML curriculum outcomes."]),
-                ),
+            db.upsert(
+                "laboratories",
+                {"slug": slug},
+                {
+                    "slug": slug,
+                    "name": name,
+                    "introduction": f"[Editable Placeholder] Official overview for the {name} at VEMU Institute of Technology (update via Admin CMS).",
+                    "equipment_json": ["[Editable Placeholder] Add verified workstation/hardware specifications."],
+                    "software_json": ["Python 3", "GCC / Java JDK", "[Editable Placeholder] Add verified installed toolchains."],
+                    "experiments_json": ["[Editable Placeholder] Add syllabus-aligned laboratory experiments."],
+                    "outcomes_json": ["Hands-on proficiency aligned with B.Tech AI&ML curriculum outcomes."],
+                    "photo_url": "",
+                    "is_placeholder": 1,
+                    "created_at": utc_now(),
+                },
             )
 
         # Question categories & sample placement bank
         cat_map: dict[str, int] = {}
         for cat_name, grp in MCQ_CATEGORIES:
-            conn.execute(
-                "INSERT OR IGNORE INTO question_categories (name, group_name) VALUES (?, ?)",
-                (cat_name, grp),
+            cat_map[cat_name] = db.upsert(
+                "question_categories",
+                {"name": cat_name},
+                {"name": cat_name, "group_name": grp},
             )
-            cat_map[cat_name] = conn.execute(
-                "SELECT id FROM question_categories WHERE name = ?", (cat_name,)
-            ).fetchone()["id"]
 
         if test_content:
-            _seed_sample_mcqs(conn, cat_map)
-            _seed_sample_coding_problems(conn)
+            _seed_sample_mcqs(db, cat_map)
+            _seed_sample_coding_problems(db)
 
         # Explicit test fixtures. Never enabled by the application startup path;
         # only the automated test suite calls this.
@@ -351,78 +421,83 @@ def initialize_database(
             admin_password = "TestAdmin!2026"
             admin_name = "Super Admin"
 
-            sec_a_id = conn.execute(
-                "SELECT id FROM sections WHERE semester_id = ? AND name = 'Section A'", (sem5_id,)
-            ).fetchone()["id"]
+            sec_a = db.find_one(
+                "sections",
+                {"semester_id": sem5_id, "name": "Section A"},
+                projection={"id": 1},
+            )
+            sec_a_id = int(sec_a["id"])
 
-            def _ensure_user(email: str, name: str, pw: str, role: str) -> int:
-                row = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-                if row:
-                    return row["id"]
-                cur = conn.execute(
-                    "INSERT INTO users (email, full_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)",
-                    (email, name, hash_password(pw), role),
+            _ensure_user(db, admin_email, admin_name, admin_password, "SUPER_ADMIN")
+            hod_uid = _ensure_user(db, "hod@vemu-aiml.local", "HOD — AI&ML (Placeholder)", "Hod@Vemu2026!", "HOD")
+            fac_uid = _ensure_user(db, "faculty@vemu-aiml.local", "Faculty Member (Placeholder)", "Faculty@Vemu2026!", "FACULTY")
+            pc_uid = _ensure_user(db, "placement@vemu-aiml.local", "Placement Coordinator (Placeholder)", "Place@Vemu2026!", "PLACEMENT_COORDINATOR")
+            stu_uid = _ensure_user(db, "student@vemu-aiml.local", "Demo Student (AI&ML)", "Student@Vemu2026!", "STUDENT")
+
+            _ensure_faculty(
+                db, hod_uid, "VEMU-AIML-HOD", "hod@vemu-aiml.local",
+                "Head of Department (Editable Placeholder)",
+                designation="Professor & Head of Department",
+                specialization="Artificial Intelligence & Machine Learning",
+            )
+            fac_id = _ensure_faculty(
+                db, fac_uid, "VEMU-AIML-FAC1", "faculty@vemu-aiml.local",
+                "Faculty Profile (Editable Placeholder)",
+                designation="Assistant Professor",
+                specialization="Machine Learning & Data Science",
+            )
+            _ensure_faculty(
+                db, pc_uid, "VEMU-AIML-PC1", "placement@vemu-aiml.local",
+                "Placement Coordinator (Editable Placeholder)",
+                designation="Placement Coordinator",
+                specialization="Placement Training & Algorithms",
+                is_published=0,
+            )
+
+            existing_student = db.find_one("students", {"user_id": stu_uid}, projection={"id": 1})
+            if existing_student:
+                stu_id = int(existing_student["id"])
+            else:
+                stu_id = db.insert(
+                    "students",
+                    {
+                        "user_id": stu_uid,
+                        "roll_number": "24AIML001",
+                        "department": "Artificial Intelligence and Machine Learning",
+                        "section": "Section A",
+                        "academic_year_id": ay_id,
+                        "semester_id": sem5_id,
+                        "section_id": sec_a_id,
+                        "batch_year": "2024-2028",
+                        "cgpa": 0.0,
+                        "mentor_faculty_id": fac_id,
+                        "created_at": utc_now(),
+                        "updated_at": utc_now(),
+                    },
                 )
-                return cur.lastrowid
-
-            _ensure_user(admin_email, admin_name, admin_password, "SUPER_ADMIN")
-            hod_uid = _ensure_user("hod@vemu-aiml.local", "HOD — AI&ML (Placeholder)", "Hod@Vemu2026!", "HOD")
-            fac_uid = _ensure_user("faculty@vemu-aiml.local", "Faculty Member (Placeholder)", "Faculty@Vemu2026!", "FACULTY")
-            pc_uid = _ensure_user("placement@vemu-aiml.local", "Placement Coordinator (Placeholder)", "Place@Vemu2026!", "PLACEMENT_COORDINATOR")
-            stu_uid = _ensure_user("student@vemu-aiml.local", "Demo Student (AI&ML)", "Student@Vemu2026!", "STUDENT")
-
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO faculty (user_id, employee_code, name, designation, qualifications, specialization, experience_years, email, is_placeholder, is_published)
-                VALUES (?, 'VEMU-AIML-HOD', 'Head of Department (Editable Placeholder)', 'Professor & Head of Department', '[Update Qualification]', 'Artificial Intelligence & Machine Learning', 0, 'hod@vemu-aiml.local', 1, 1)
-                """,
-                (hod_uid,),
+            db.update_one(
+                "users",
+                {"id": stu_uid, "$or": [{"username": None}, {"username": ""}]},
+                {"$set": {"username": "24aiml001"}},
             )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO faculty (user_id, employee_code, name, designation, qualifications, specialization, experience_years, email, is_placeholder, is_published)
-                VALUES (?, 'VEMU-AIML-FAC1', 'Faculty Profile (Editable Placeholder)', 'Assistant Professor', '[Update Qualification]', 'Machine Learning & Data Science', 0, 'faculty@vemu-aiml.local', 1, 1)
-                """,
-                (fac_uid,),
-            )
-            fac_id = conn.execute("SELECT id FROM faculty WHERE user_id = ?", (fac_uid,)).fetchone()["id"]
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO faculty (user_id, employee_code, name, designation, qualifications, specialization, experience_years, email, is_placeholder, is_published)
-                VALUES (?, 'VEMU-AIML-PC1', 'Placement Coordinator (Editable Placeholder)', 'Placement Coordinator', '[Update Qualification]', 'Placement Training & Algorithms', 0, 'placement@vemu-aiml.local', 1, 0)
-                """,
-                (pc_uid,),
-            )
-
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO students (user_id, roll_number, department, section, academic_year_id, semester_id, section_id, batch_year, mentor_faculty_id)
-                VALUES (?, '24AIML001', 'Artificial Intelligence and Machine Learning', 'Section A', ?, ?, ?, '2024-2028', ?)
-                """,
-                (stu_uid, ay_id, sem5_id, sec_a_id, fac_id),
-            )
-            conn.execute(
-                "UPDATE users SET username = '24aiml001' WHERE id = ? AND (username IS NULL OR username = '')",
-                (stu_uid,),
-            )
-            stu_id = conn.execute("SELECT id FROM students WHERE user_id = ?", (stu_uid,)).fetchone()["id"]
 
             for code, sname in [
                 ("AIML501", "Machine Learning"),
                 ("AIML502", "Deep Learning & Neural Networks"),
                 ("AIML503", "Design and Analysis of Algorithms"),
             ]:
-                conn.execute(
-                    "INSERT OR IGNORE INTO subjects (code, name, semester_id, faculty_id, credits, subject_type) VALUES (?, ?, ?, ?, 3, 'Theory')",
-                    (code, sname, sem5_id, fac_id),
+                sub_id = db.upsert(
+                    "subjects",
+                    {"code": code},
+                    {"code": code, "name": sname, "semester_id": sem5_id, "faculty_id": fac_id, "credits": 3, "subject_type": "Theory"},
                 )
-                sub_id = conn.execute("SELECT id FROM subjects WHERE code = ?", (code,)).fetchone()["id"]
-                conn.execute(
-                    "INSERT OR IGNORE INTO enrollments (student_id, subject_id, section_id) VALUES (?, ?, ?)",
-                    (stu_id, sub_id, sec_a_id),
+                db.upsert(
+                    "enrollments",
+                    {"student_id": stu_id, "subject_id": sub_id},
+                    {"student_id": stu_id, "subject_id": sub_id, "section_id": sec_a_id, "enrolled_at": utc_now()},
                 )
 
 
 if __name__ == "__main__":
     initialize_database()
-    print("Database initialized successfully (clean baseline; no demo or sample records).")
+    print("MongoDB initialized successfully (clean baseline; no demo or sample records).")

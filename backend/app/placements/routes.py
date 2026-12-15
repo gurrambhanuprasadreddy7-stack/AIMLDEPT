@@ -1,12 +1,10 @@
 """Placement Preparation Analytics powered by real database exam & coding submission records."""
 from __future__ import annotations
 
-import json
-
 from fastapi import APIRouter, Depends, Response
 
 from app.core.auth import require_roles
-from app.database.db import db_session, rows_to_dicts
+from app.database.db import db_session
 from app.services.reports import generate_excel_report, generate_pdf_report
 
 router = APIRouter(prefix="/placements-analytics", tags=["Placement Analytics"])
@@ -15,31 +13,51 @@ router = APIRouter(prefix="/placements-analytics", tags=["Placement Analytics"])
 @router.get("/student/me")
 def get_student_placement_dashboard(user: dict = Depends(require_roles("STUDENT"))):
     stu = user.get("student_profile")
-    with db_session() as conn:
-        available_exams = rows_to_dicts(
-            conn.execute("SELECT id, title, exam_mode, question_count, duration_minutes, total_marks, start_time, end_time FROM exams WHERE is_published = 1 ORDER BY start_time ASC").fetchall()
+    with db_session() as db:
+        available_exams = db.find(
+            "exams",
+            {"is_published": 1},
+            projection={
+                "id": 1,
+                "title": 1,
+                "exam_mode": 1,
+                "question_count": 1,
+                "duration_minutes": 1,
+                "total_marks": 1,
+                "start_time": 1,
+                "end_time": 1,
+            },
+            sort=[("start_time", 1)],
         )
-        attempts = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT ea.*, e.title AS exam_title, e.exam_mode
-                FROM exam_attempts ea
-                JOIN exams e ON e.id = ea.exam_id
-                WHERE ea.student_id = ? AND ea.status = 'EVALUATED'
-                ORDER BY ea.submitted_at DESC
-                """,
-                (stu["id"],),
-            ).fetchall()
+        attempt_docs = db.find(
+            "exam_attempts",
+            {"student_id": stu["id"], "status": "EVALUATED"},
+            sort=[("submitted_at", -1)],
         )
-        coding_subs = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT language, status, marks_obtained, max_marks
-                FROM coding_submissions
-                WHERE student_id = ? AND is_run_only = 0
-                """,
-                (stu["id"],),
-            ).fetchall()
+        exam_ids = [a["exam_id"] for a in attempt_docs]
+        exams = (
+            db.find(
+                "exams",
+                {"id": {"$in": exam_ids}},
+                projection={"id": 1, "title": 1, "exam_mode": 1},
+            )
+            if exam_ids
+            else []
+        )
+        exam_map = {e["id"]: e for e in exams}
+        attempts = []
+        for a in attempt_docs:
+            exam = exam_map.get(a["exam_id"])
+            if not exam:
+                continue
+            row = dict(a)
+            row["exam_title"] = exam["title"]
+            row["exam_mode"] = exam["exam_mode"]
+            attempts.append(row)
+        coding_subs = db.find(
+            "coding_submissions",
+            {"student_id": stu["id"], "is_run_only": 0},
+            projection={"language": 1, "status": 1, "marks_obtained": 1, "max_marks": 1},
         )
 
     percentages = [float(a["percentage"]) for a in attempts]
@@ -49,7 +67,7 @@ def get_student_placement_dashboard(user: dict = Depends(require_roles("STUDENT"
     # Aggregate category performance across all evaluated attempts
     cat_totals: dict[str, dict] = {}
     for a in attempts:
-        summary = json.loads(a.get("summary_json") or "{}")
+        summary = a.get("summary_json") or {}
         for cat_name, stats in summary.get("category_breakdown", {}).items():
             if cat_name not in cat_totals:
                 cat_totals[cat_name] = {"correct": 0, "total": 0}
@@ -87,21 +105,72 @@ def get_student_placement_dashboard(user: dict = Depends(require_roles("STUDENT"
 def get_department_placement_analytics(
     user: dict = Depends(require_roles("HOD", "PLACEMENT_COORDINATOR", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT st.roll_number, u.full_name, e.title AS exam_title, e.exam_mode,
-                       ea.mcq_score, ea.coding_score, ea.total_score, ea.max_score, ea.percentage, ea.passed, ea.submitted_at
-                FROM exam_attempts ea
-                JOIN students st ON st.id = ea.student_id
-                JOIN users u ON u.id = st.user_id
-                JOIN exams e ON e.id = ea.exam_id
-                WHERE ea.status = 'EVALUATED'
-                ORDER BY ea.submitted_at DESC
-                """
-            ).fetchall()
+    with db_session() as db:
+        attempt_docs = db.find(
+            "exam_attempts",
+            {"status": "EVALUATED"},
+            sort=[("submitted_at", -1)],
         )
+        student_ids = list({a["student_id"] for a in attempt_docs})
+        exam_ids = list({a["exam_id"] for a in attempt_docs})
+        students = (
+            db.find(
+                "students",
+                {"id": {"$in": student_ids}},
+                projection={"id": 1, "user_id": 1, "roll_number": 1},
+            )
+            if student_ids
+            else []
+        )
+        student_map = {st["id"]: st for st in students}
+        user_ids = [st["user_id"] for st in students]
+        users = (
+            db.find(
+                "users",
+                {"id": {"$in": user_ids}},
+                projection={"id": 1, "full_name": 1},
+            )
+            if user_ids
+            else []
+        )
+        user_map = {u["id"]: u for u in users}
+        exams = (
+            db.find(
+                "exams",
+                {"id": {"$in": exam_ids}},
+                projection={"id": 1, "title": 1, "exam_mode": 1},
+            )
+            if exam_ids
+            else []
+        )
+        exam_map = {e["id"]: e for e in exams}
+
+        rows = []
+        for a in attempt_docs:
+            student = student_map.get(a["student_id"])
+            if not student:
+                continue
+            user_row = user_map.get(student["user_id"])
+            if not user_row:
+                continue
+            exam = exam_map.get(a["exam_id"])
+            if not exam:
+                continue
+            rows.append(
+                {
+                    "roll_number": student["roll_number"],
+                    "full_name": user_row["full_name"],
+                    "exam_title": exam["title"],
+                    "exam_mode": exam["exam_mode"],
+                    "mcq_score": a["mcq_score"],
+                    "coding_score": a["coding_score"],
+                    "total_score": a["total_score"],
+                    "max_score": a["max_score"],
+                    "percentage": a["percentage"],
+                    "passed": a["passed"],
+                    "submitted_at": a["submitted_at"],
+                }
+            )
     pass_count = sum(1 for r in rows if r["passed"])
     avg_pct = round(sum(float(r["percentage"]) for r in rows) / len(rows), 2) if rows else 0.0
     return {
@@ -140,23 +209,77 @@ def export_placement_analytics(
 def get_department_leaderboard(
     user: dict = Depends(require_roles("STUDENT", "FACULTY", "PLACEMENT_COORDINATOR", "HOD", "SUPER_ADMIN")),
 ):
-    with db_session() as conn:
-        rows = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT st.roll_number, u.full_name, sec.name AS section_name,
-                       COUNT(DISTINCT CASE WHEN ea.status = 'EVALUATED' THEN ea.id END) AS exams_taken,
-                       COALESCE(ROUND(AVG(CASE WHEN ea.status = 'EVALUATED' THEN ea.percentage END), 2), 0) AS avg_percentage,
-                       COUNT(DISTINCT CASE WHEN cs.status = 'ACCEPTED' AND cs.is_run_only = 0 THEN cs.problem_id END) AS coding_solved
-                FROM students st
-                JOIN users u ON u.id = st.user_id
-                LEFT JOIN sections sec ON sec.id = st.section_id
-                LEFT JOIN exam_attempts ea ON ea.student_id = st.id
-                LEFT JOIN coding_submissions cs ON cs.student_id = st.id
-                GROUP BY st.id
-                ORDER BY avg_percentage DESC, coding_solved DESC, st.roll_number ASC
-                LIMIT 50
-                """
-            ).fetchall()
+    with db_session() as db:
+        students = db.find(
+            "students",
+            projection={"id": 1, "user_id": 1, "roll_number": 1, "section_id": 1},
         )
-    return {"leaderboard": rows}
+        user_ids = [st["user_id"] for st in students]
+        users = (
+            db.find(
+                "users",
+                {"id": {"$in": user_ids}},
+                projection={"id": 1, "full_name": 1},
+            )
+            if user_ids
+            else []
+        )
+        user_map = {u["id"]: u for u in users}
+        section_ids = [st["section_id"] for st in students if st.get("section_id") is not None]
+        sections = (
+            db.find(
+                "sections",
+                {"id": {"$in": section_ids}},
+                projection={"id": 1, "name": 1},
+            )
+            if section_ids
+            else []
+        )
+        section_map = {s["id"]: s["name"] for s in sections}
+        student_ids = [st["id"] for st in students]
+        attempts = (
+            db.find(
+                "exam_attempts",
+                {"student_id": {"$in": student_ids}},
+                projection={"id": 1, "student_id": 1, "status": 1, "percentage": 1},
+            )
+            if student_ids
+            else []
+        )
+        submissions = (
+            db.find(
+                "coding_submissions",
+                {"student_id": {"$in": student_ids}, "status": "ACCEPTED", "is_run_only": 0},
+                projection={"student_id": 1, "problem_id": 1},
+            )
+            if student_ids
+            else []
+        )
+
+    attempts_by_student: dict[int, list] = {}
+    for a in attempts:
+        attempts_by_student.setdefault(a["student_id"], []).append(a)
+    solved_by_student: dict[int, set] = {}
+    for cs in submissions:
+        solved_by_student.setdefault(cs["student_id"], set()).add(cs["problem_id"])
+
+    rows = []
+    for student in students:
+        user_row = user_map.get(student["user_id"])
+        if not user_row:
+            continue
+        student_attempts = attempts_by_student.get(student["id"], [])
+        evaluated = [a for a in student_attempts if a["status"] == "EVALUATED"]
+        percentages = [float(a["percentage"]) for a in evaluated]
+        rows.append(
+            {
+                "roll_number": student["roll_number"],
+                "full_name": user_row["full_name"],
+                "section_name": section_map.get(student.get("section_id")),
+                "exams_taken": len(evaluated),
+                "avg_percentage": round(sum(percentages) / len(percentages), 2) if percentages else 0,
+                "coding_solved": len(solved_by_student.get(student["id"], set())),
+            }
+        )
+    rows.sort(key=lambda r: (-float(r["avg_percentage"]), -int(r["coding_solved"]), r["roll_number"]))
+    return {"leaderboard": rows[:50]}

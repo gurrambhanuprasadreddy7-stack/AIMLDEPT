@@ -6,10 +6,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Isolate test database before importing app modules
+# Isolate test database before importing app modules. The test suite runs
+# against an in-process mongomock database so no MongoDB server is required.
 _TMP_DIR = tempfile.TemporaryDirectory(prefix="vemu_test_")
 os.environ["ENVIRONMENT"] = "test"
-os.environ["SQLITE_PATH"] = str(Path(_TMP_DIR.name) / "test_vemu.db")
+os.environ["USE_MONGOMOCK"] = "1"
+os.environ["MONGODB_DB"] = f"vemu_test_{os.getpid()}"
 os.environ["UPLOAD_DIR"] = str(Path(_TMP_DIR.name) / "uploads")
 os.environ["BACKUP_DIR"] = str(Path(_TMP_DIR.name) / "backups")
 os.environ["ADMIN_SETUP_TOKEN"] = "TEST-SETUP-TOKEN-999"
@@ -875,8 +877,8 @@ def test_admin_content_crud_rbac_and_guards():
 
     # A question used by an exam must not be deletable.
     from app.database.db import db_session
-    with db_session() as conn:
-        attached = conn.execute("SELECT question_id FROM exam_questions LIMIT 1").fetchone()
+    with db_session() as db:
+        attached = db.find_one("exam_questions", projection={"question_id": 1})
     if attached:
         blocked = client.delete(f"/api/v1/examinations/questions/{attached['question_id']}", headers=admin_hdrs)
         assert blocked.status_code == 409
@@ -988,27 +990,19 @@ def test_admin_content_crud_rbac_and_guards():
 
 def test_clean_install_contains_no_demo_records():
     """Default initialization must not seed demo users or sample exam records."""
-    import sqlite3
+    from app.database.db import db_session
 
-    with tempfile.TemporaryDirectory(prefix="vemu_clean_") as td:
-        clean_db = str(Path(td) / "clean.db")
-        initialize_database(db_path=clean_db)
-        conn = sqlite3.connect(clean_db)
-        try:
-            def count(table: str) -> int:
-                return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-
-            assert count("users") == 0
-            assert count("faculty") == 0
-            assert count("students") == 0
-            assert count("questions") == 0
-            assert count("coding_problems") == 0
-            assert count("contact_enquiries") == 0
-            assert count("roles") == 5
-            assert count("department_settings") > 0
-            assert count("academic_years") == 1
-        finally:
-            conn.close()
+    initialize_database(db_name="vemu_clean_install")
+    with db_session("vemu_clean_install") as db:
+        assert db.count("users") == 0
+        assert db.count("faculty") == 0
+        assert db.count("students") == 0
+        assert db.count("questions") == 0
+        assert db.count("coding_problems") == 0
+        assert db.count("contact_enquiries") == 0
+        assert db.count("roles") == 5
+        assert db.count("department_settings") > 0
+        assert db.count("academic_years") == 1
 
 
 def test_bulk_student_login_generation_end_to_end():
@@ -1072,11 +1066,16 @@ def test_bulk_student_login_generation_end_to_end():
     assert any(c.isupper() for c in temporary_password)
     assert any(c.isdigit() for c in temporary_password)
 
-    with db_session() as conn:
-        stored = conn.execute(
-            "SELECT password_hash, must_change_password FROM users WHERE username = ?",
-            ("26aiml701",),
-        ).fetchone()
+    with db_session() as db:
+        stored = db.find_one(
+            "users",
+            {"username": "26aiml701"},
+            projection={
+                "_id": 0,
+                "password_hash": 1,
+                "must_change_password": 1,
+            },
+        )
     assert stored is not None
     assert stored["password_hash"] != temporary_password
     assert temporary_password not in stored["password_hash"]

@@ -9,7 +9,7 @@ This module adds a much stricter sliding-window limiter around credentials:
 Successful logins clear the account-specific bucket, while the IP bucket is
 allowed to age out naturally so an attacker cannot reset it by logging into a
 different account they control. The data is process-local, which matches the
-current single-process SQLite deployment. A multi-worker deployment should use
+current single-process deployment. A multi-worker deployment should use
 a shared store (for example Redis).
 """
 from __future__ import annotations

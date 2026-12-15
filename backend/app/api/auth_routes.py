@@ -27,7 +27,7 @@ from app.core.security import (
     password_policy_error,
     verify_password,
 )
-from app.database.db import db_session, log_audit, row_to_dict, utc_now
+from app.database.db import db_session, log_audit, utc_now
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -78,25 +78,34 @@ def setup_first_admin(payload: InitialAdminSetupRequest, request: Request):
         settings.ADMIN_SETUP_TOKEN.encode("utf-8"),
     ):
         raise HTTPException(status_code=403, detail="Invalid setup token.")
-    with db_session() as conn:
-        existing_admin = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE role = 'SUPER_ADMIN'"
-        ).fetchone()[0]
-        if existing_admin > 0:
+    with db_session() as db:
+        if db.count("users", {"role": "SUPER_ADMIN"}) > 0:
             raise HTTPException(
                 status_code=409,
                 detail="Initial Super Admin already exists. Public admin registration is disabled.",
             )
-        cur = conn.execute(
-            """
-            INSERT INTO users (email, full_name, password_hash, role, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, 'SUPER_ADMIN', 1, ?, ?)
-            """,
-            (payload.email.lower().strip(), payload.full_name.strip(), hash_password(payload.password), utc_now(), utc_now()),
+        now = utc_now()
+        admin_id = db.insert(
+            "users",
+            {
+                "email": payload.email.lower().strip(),
+                "username": None,
+                "full_name": payload.full_name.strip(),
+                "password_hash": hash_password(payload.password),
+                "role": "SUPER_ADMIN",
+                "is_active": 1,
+                "must_change_password": 0,
+                "password_changed_at": None,
+                "token_version": 0,
+                "phone": "",
+                "avatar_url": "",
+                "last_login_at": None,
+                "created_at": now,
+                "updated_at": now,
+            },
         )
-        admin_id = cur.lastrowid
         log_audit(
-            conn,
+            db,
             admin_id,
             "SUPER_ADMIN",
             "SETUP_INITIAL_ADMIN",
@@ -142,21 +151,13 @@ def login(payload: LoginRequest, request: Request, response: Response):
             headers={"Retry-After": str(retry_after)},
         )
 
-    with db_session() as conn:
+    with db_session() as db:
         if "@" in identifier:
-            user = row_to_dict(
-                conn.execute(
-                    "SELECT * FROM users WHERE LOWER(email) = ?",
-                    (identifier,),
-                ).fetchone()
-            )
+            user = db.find_one("users", {"email": identifier})
         else:
-            user = row_to_dict(
-                conn.execute(
-                    "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
-                    (identifier,),
-                ).fetchone()
-            )
+            # Usernames are stored lowercase; the collation index also makes
+            # this lookup case-insensitive at the database level.
+            user = db.find_one("users", {"username": identifier})
 
         if not user:
             # Equalize the response time for unknown accounts.
@@ -179,12 +180,10 @@ def login(payload: LoginRequest, request: Request, response: Response):
             )
 
         clear_login_failures(client_ip, identifier)
-        conn.execute(
-            "UPDATE users SET last_login_at = ? WHERE id = ?",
-            (utc_now(), user["id"]),
-        )
+        now = utc_now()
+        db.update_one("users", {"id": user["id"]}, {"$set": {"last_login_at": now}})
         log_audit(
-            conn,
+            db,
             user["id"],
             user["role"],
             "LOGIN",
@@ -224,16 +223,20 @@ def refresh_token(payload: RefreshRequest, response: Response):
     if not decoded or decoded.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token.")
     user_id = int(decoded["sub"])
-    with db_session() as conn:
-        user = row_to_dict(
-            conn.execute(
-                """
-                SELECT id, email, username, role, is_active, must_change_password,
-                       token_version
-                FROM users WHERE id = ?
-                """,
-                (user_id,),
-            ).fetchone()
+    with db_session() as db:
+        user = db.find_one(
+            "users",
+            {"id": user_id},
+            projection={
+                "_id": 0,
+                "id": 1,
+                "email": 1,
+                "username": 1,
+                "role": 1,
+                "is_active": 1,
+                "must_change_password": 1,
+                "token_version": 1,
+            },
         )
         if not user or not user["is_active"]:
             raise HTTPException(status_code=401, detail="User no longer active.")
@@ -291,36 +294,30 @@ def change_password(
             detail="New password must be different from the current password.",
         )
 
-    with db_session() as conn:
-        row = conn.execute(
-            "SELECT password_hash FROM users WHERE id = ?",
-            (current_user["id"],),
-        ).fetchone()
+    with db_session() as db:
+        row = db.find_one(
+            "users",
+            {"id": current_user["id"]},
+            projection={"_id": 0, "password_hash": 1},
+        )
         if not row or not verify_password(payload.current_password, row["password_hash"]):
             raise HTTPException(status_code=400, detail="Current password is incorrect.")
-        conn.execute(
-            """
-            UPDATE users
-            SET password_hash = ?, must_change_password = 0,
-                password_changed_at = ?, updated_at = ?,
-                token_version = token_version + 1
-            WHERE id = ?
-            """,
-            (
-                hash_password(payload.new_password),
-                utc_now(),
-                utc_now(),
-                current_user["id"],
-            ),
+        now = utc_now()
+        updated = db.increment(
+            "users",
+            {"id": current_user["id"]},
+            "token_version",
+            1,
+            set_fields={
+                "password_hash": hash_password(payload.new_password),
+                "must_change_password": 0,
+                "password_changed_at": now,
+                "updated_at": now,
+            },
         )
-        new_version = int(
-            conn.execute(
-                "SELECT token_version FROM users WHERE id = ?",
-                (current_user["id"],),
-            ).fetchone()[0]
-        )
+        new_version = int(updated["token_version"])
         log_audit(
-            conn,
+            db,
             current_user["id"],
             current_user["role"],
             "CHANGE_PASSWORD",
@@ -354,14 +351,16 @@ def change_password(
 @router.post("/logout")
 def logout(response: Response, current_user: dict = Depends(get_current_user)):
     """Invalidate every access/refresh token issued for this account."""
-    with db_session() as conn:
-        conn.execute(
-            "UPDATE users SET token_version = token_version + 1, updated_at = ? "
-            "WHERE id = ?",
-            (utc_now(), current_user["id"]),
+    with db_session() as db:
+        db.increment(
+            "users",
+            {"id": current_user["id"]},
+            "token_version",
+            1,
+            set_fields={"updated_at": utc_now()},
         )
         log_audit(
-            conn,
+            db,
             current_user["id"],
             current_user["role"],
             "LOGOUT_ALL_SESSIONS",
@@ -371,4 +370,3 @@ def logout(response: Response, current_user: dict = Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store, max-age=0"
     response.headers["Pragma"] = "no-cache"
     return {"message": "Signed out. All sessions have been revoked."}
-

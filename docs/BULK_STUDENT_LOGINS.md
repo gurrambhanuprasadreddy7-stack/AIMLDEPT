@@ -11,79 +11,26 @@ student accounts with one-time temporary credentials.
 - Credentials CSV can be downloaded **exactly once**
 - Only `SUPER_ADMIN` can import rosters or reset student passwords
 
-## 1. Database schema
+## 1. Database collections
 
-The relevant new/changed tables are created automatically at startup. Existing
-SQLite databases receive additive migrations, so no manual migration is needed.
+Data is stored in **MongoDB**. Collections, indexes, and numeric `id` counters
+are created automatically at startup by `init_schema()` in
+`backend/app/database/db.py`; no manual migration is needed.
 
-```sql
--- Existing users table, extended for roll-number login and first-login policy.
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE,
-    username TEXT,                     -- lowercase roll number for students; NULL for staff
-    full_name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,       -- PBKDF2-SHA256, never a plain-text password
-    role TEXT NOT NULL CHECK(role IN (
-        'SUPER_ADMIN', 'HOD', 'FACULTY', 'STUDENT', 'PLACEMENT_COORDINATOR'
-    )),
-    is_active INTEGER NOT NULL DEFAULT 1,
-    must_change_password INTEGER NOT NULL DEFAULT 0,
-    password_changed_at TEXT,
-    phone TEXT DEFAULT '',
-    avatar_url TEXT DEFAULT '',
-    last_login_at TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
--- Case-insensitive uniqueness; multiple NULL usernames remain allowed.
-CREATE UNIQUE INDEX idx_users_username_nocase
-    ON users(username COLLATE NOCASE);
-
--- Existing students table, extended with the roster section label.
-CREATE TABLE students (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    roll_number TEXT NOT NULL UNIQUE,  -- stored uppercase
-    department TEXT NOT NULL DEFAULT 'Artificial Intelligence and Machine Learning',
-    section TEXT NOT NULL DEFAULT '',  -- text label from the uploaded roster
-    academic_year_id INTEGER REFERENCES academic_years(id) ON DELETE SET NULL,
-    semester_id INTEGER REFERENCES semesters(id) ON DELETE SET NULL,
-    section_id INTEGER REFERENCES sections(id) ON DELETE SET NULL,
-    batch_year TEXT DEFAULT '',
-    cgpa REAL DEFAULT 0.0,
-    mentor_faculty_id INTEGER REFERENCES faculty(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
--- Audit metadata for each upload. report_json holds the row-by-row report.
--- Temporary passwords are deliberately absent from this table.
-CREATE TABLE student_import_batches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    original_filename TEXT NOT NULL DEFAULT '',
-    total_rows INTEGER NOT NULL DEFAULT 0,
-    created_count INTEGER NOT NULL DEFAULT 0,
-    skipped_count INTEGER NOT NULL DEFAULT 0,
-    error_count INTEGER NOT NULL DEFAULT 0,
-    report_json TEXT NOT NULL DEFAULT '[]',
-    credentials_downloaded_at TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-Upgrade statements for an older database:
-
-```sql
-ALTER TABLE users ADD COLUMN username TEXT;
-ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE users ADD COLUMN password_changed_at TEXT;
-ALTER TABLE students ADD COLUMN section TEXT NOT NULL DEFAULT '';
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase
-    ON users(username COLLATE NOCASE);
-```
+- **`users`** — includes `username` (lowercase roll number for students, `None`
+  for staff), `must_change_password`, `password_changed_at`, and a
+  `password_hash` produced with PBKDF2-HMAC-SHA256 (never plain text). Unique
+  indexes enforce case-insensitive email and username uniqueness while allowing
+  multiple staff accounts with a missing username.
+- **`students`** — includes `roll_number` (stored uppercase, unique), `user_id`
+  (unique), `section` (label from the uploaded roster), and optional academic
+  references (`academic_year_id`, `semester_id`, `section_id`,
+  `mentor_faculty_id`).
+- **`student_import_batches`** — audit metadata for each upload: `uploaded_by`,
+  `original_filename`, `total_rows`, `created_count`, `skipped_count`,
+  `error_count`, `report_json` (stored as a native list of row results),
+  `credentials_downloaded_at`, and `created_at`. Temporary passwords are
+  deliberately absent from this collection.
 
 ## 2. Required file format
 
@@ -390,12 +337,12 @@ response:
 - Unknown accounts and wrong passwords return the same `401` message to prevent
   account enumeration. A dummy password verification keeps timing comparable.
 - All values are trimmed, Unicode-normalised, stripped of control characters,
-  length-checked, and inserted with parameterized SQL.
+  length-checked, and written through the parameterized MongoDB data helper.
 - Uploaded files are limited to 15 MB and 1000 data rows by default.
 - Temporary passwords are generated with `secrets`, always contain lowercase,
   uppercase, and digits, and are hashed with PBKDF2-HMAC-SHA256 (260,000
   iterations, random per-user salt).
-- Passwords are never written to audit logs, API reports, or SQLite.
+- Passwords are never written to audit logs, API reports, or MongoDB.
 
 Configurable environment variables:
 
@@ -426,5 +373,5 @@ re-upload the roster (existing rows are skipped) if that happens.
 - `backend/app/api/admin_routes.py` — import/reset endpoints
 - `backend/app/api/auth_routes.py` — username/email login, forced password change
 - `backend/app/core/auth.py` — first-login endpoint guard
-- `backend/app/database/db.py` — schema and idempotent migrations
+- `backend/app/database/db.py` — MongoDB data helper, indexes, and id counters
 - `backend/tests/test_platform.py` — end-to-end tests for the module

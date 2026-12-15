@@ -1,14 +1,15 @@
-"""Consistent, verifiable backups for the SQLite database and uploaded files.
+"""Consistent, verifiable backups for the MongoDB database and uploaded files.
 
 The backup format is a ZIP archive containing:
 
-    manifest.json          metadata and SHA-256 of the database
-    database.sqlite        consistent snapshot taken with SQLite's backup API
+    manifest.json          metadata, collection counts, and SHA-256 of the database snapshot
+    database.json          Extended-JSON snapshot of every MongoDB collection
     uploads/...            uploaded images and documents
 
-Restore validates every path, the archive size, and the database checksum
-before replacing anything, and keeps ``.pre-restore`` copies of the current
-database and uploads. Restores must be run while the API and executor are stopped.
+Restore validates every path, the archive size, the snapshot checksum, and the
+snapshot structure before replacing anything. It keeps ``uploads.pre-restore``
+and writes a ``pre-restore-*.json`` database snapshot before wiping the target
+collections. Restores must be run while the API and executor are stopped.
 """
 from __future__ import annotations
 
@@ -16,18 +17,22 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
+from bson import json_util
+from pymongo.database import Database as PyMongoDatabase
+
 from app.core.config import settings
+from app.database.db import get_database, init_schema
 
 BACKUP_PREFIX = "vemu-backup-"
 MANIFEST_NAME = "manifest.json"
-DATABASE_NAME = "database.sqlite"
+DATABASE_NAME = "database.json"
+BACKUP_FORMAT = 2
 UPLOAD_PREFIX = "uploads/"
 _SKIP_DIRS = {".exec_runs", "__pycache__", ".pytest_cache", ".git"}
 # A restore should never be able to fill the disk with a malicious archive.
@@ -59,31 +64,62 @@ def _iter_upload_files(upload_dir: Path) -> Iterable[Path]:
                 yield path
 
 
-def _snapshot_database(source: Path, destination: Path) -> None:
-    if not source.is_file():
-        raise BackupError(f"Database file not found: {source}")
-    source_conn = sqlite3.connect(str(source), timeout=30)
-    destination_conn = sqlite3.connect(str(destination))
+def _database_collections(database: PyMongoDatabase) -> list[str]:
+    return sorted(
+        name
+        for name in database.list_collection_names()
+        if not name.startswith("system.")
+    )
+
+
+def _database_has_data(database: PyMongoDatabase) -> bool:
+    for name in _database_collections(database):
+        if database[name].count_documents({}) > 0:
+            return True
+    return False
+
+
+def _snapshot_database(database: PyMongoDatabase, destination: Path) -> dict:
+    """Write a consistent Extended-JSON snapshot of all collections to *destination*."""
+    collections: dict[str, list[dict]] = {}
+    for name in _database_collections(database):
+        collections[name] = list(database[name].find({}))
+    payload = {"collections": collections}
+    destination.write_text(json_util.dumps(payload), encoding="utf-8")
+    counts = {name: len(docs) for name, docs in collections.items()}
+    return {"collections": counts, "documents": sum(counts.values())}
+
+
+def _load_snapshot(path: Path) -> dict[str, list[dict]]:
     try:
-        source_conn.backup(destination_conn)
-        destination_conn.execute("PRAGMA journal_mode = DELETE;")
-        integrity = destination_conn.execute("PRAGMA integrity_check;").fetchone()
-        if not integrity or str(integrity[0]).lower() != "ok":
-            raise BackupError("SQLite integrity check failed for the backup snapshot.")
-    finally:
-        destination_conn.close()
-        source_conn.close()
+        payload = json_util.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+        raise BackupError("Backup database snapshot is not valid JSON.") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("collections"), dict):
+        raise BackupError("Backup database snapshot is malformed.")
+    collections: dict[str, list[dict]] = {}
+    for name, docs in payload["collections"].items():
+        if (
+            not isinstance(name, str)
+            or name.startswith("system.")
+            or not isinstance(docs, list)
+            or not all(isinstance(doc, dict) for doc in docs)
+        ):
+            raise BackupError("Backup database snapshot is malformed.")
+        collections[name] = docs
+    return collections
 
 
 def create_backup(
     *,
     backup_dir: Path | None = None,
-    database_path: Path | None = None,
+    database_name: str | None = None,
     upload_dir: Path | None = None,
     retention_days: int | None = None,
 ) -> Path:
     """Create a timestamped backup archive and apply the retention policy."""
-    database = Path(database_path or settings.SQLITE_PATH).expanduser().resolve()
+    target_db = database_name or settings.MONGODB_DB
+    database = get_database(target_db)
     uploads = Path(upload_dir or settings.UPLOAD_DIR).expanduser().resolve()
     target_dir = Path(backup_dir or settings.BACKUP_DIR).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -101,17 +137,20 @@ def create_backup(
 
     with tempfile.TemporaryDirectory(prefix="vemu_backup_") as tmp:
         snapshot = Path(tmp) / DATABASE_NAME
-        _snapshot_database(database, snapshot)
+        info = _snapshot_database(database, snapshot)
 
         upload_files = list(_iter_upload_files(uploads))
         upload_bytes = sum(path.stat().st_size for path in upload_files)
         manifest = {
-            "format": 1,
+            "format": BACKUP_FORMAT,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "database": {
                 "name": DATABASE_NAME,
+                "database_name": target_db,
                 "size": snapshot.stat().st_size,
                 "sha256": _sha256(snapshot),
+                "collections": info["collections"],
+                "documents": info["documents"],
             },
             "uploads": {
                 "included": uploads.exists(),
@@ -165,7 +204,7 @@ def _safe_member(name: str) -> bool:
 
 
 def verify_backup(archive: Path) -> dict:
-    """Validate archive structure, path safety, size, and the database checksum."""
+    """Validate archive structure, path safety, size, and the database snapshot checksum."""
     archive = Path(archive)
     if not archive.is_file():
         raise BackupError(f"Backup archive not found: {archive}")
@@ -187,7 +226,7 @@ def verify_backup(archive: Path) -> dict:
             if total > MAX_RESTORE_BYTES:
                 raise BackupError("Backup is larger than the safe restore limit.")
             manifest = json.loads(bundle.read(MANIFEST_NAME).decode("utf-8"))
-            if not isinstance(manifest, dict) or manifest.get("format") != 1:
+            if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
                 raise BackupError("Unsupported backup format.")
             upload_infos = [
                 info
@@ -218,6 +257,32 @@ def verify_backup(archive: Path) -> dict:
                 raise BackupError("Backup manifest is missing database metadata.")
             if size != expected.get("size") or digest.hexdigest() != expected.get("sha256"):
                 raise BackupError("Backup database checksum does not match its manifest.")
+            raw_snapshot = bundle.read(DATABASE_NAME).decode("utf-8")
+            try:
+                payload = json_util.loads(raw_snapshot)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise BackupError("Backup database snapshot is not valid JSON.") from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("collections"), dict):
+                raise BackupError("Backup database snapshot is malformed.")
+            collections = payload["collections"]
+            counts: dict[str, int] = {}
+            for name, docs in collections.items():
+                if (
+                    not isinstance(name, str)
+                    or name.startswith("system.")
+                    or not isinstance(docs, list)
+                    or not all(isinstance(doc, dict) for doc in docs)
+                ):
+                    raise BackupError("Backup database snapshot is malformed.")
+                counts[name] = len(docs)
+            expected_counts = expected.get("collections")
+            if isinstance(expected_counts, dict):
+                if counts != expected_counts:
+                    raise BackupError(
+                        "Backup database metadata does not match its contents."
+                    )
+            if "documents" in expected and expected.get("documents") != sum(counts.values()):
+                raise BackupError("Backup database metadata does not match its contents.")
             return manifest
     except zipfile.BadZipFile as exc:
         raise BackupError("Backup is not a valid ZIP archive.") from exc
@@ -230,20 +295,24 @@ def verify_backup(archive: Path) -> dict:
 def restore_backup(
     *,
     archive: Path,
-    database_path: Path | None = None,
+    database_name: str | None = None,
     upload_dir: Path | None = None,
+    backup_dir: Path | None = None,
     force: bool = False,
 ) -> dict:
-    """Restore a verified backup, preserving the current database as a fallback."""
-    database = Path(database_path or settings.SQLITE_PATH).expanduser().resolve()
+    """Restore a verified backup, preserving the current uploads as a fallback."""
+    target_db = database_name or settings.MONGODB_DB
+    database = get_database(target_db)
     uploads = Path(upload_dir or settings.UPLOAD_DIR).expanduser().resolve()
     manifest = verify_backup(Path(archive))
-    if (database.exists() or uploads.exists()) and not force:
+    has_existing_db = _database_has_data(database)
+    if (has_existing_db or uploads.exists()) and not force:
         raise BackupError(
             "Target database or uploads already exist. Re-run with force=True "
             "only after stopping the API and taking a fresh backup."
         )
 
+    pre_restore_db_path: Path | None = None
     with tempfile.TemporaryDirectory(prefix="vemu_restore_") as tmp:
         extract_root = Path(tmp) / "extract"
         extract_root.mkdir()
@@ -258,21 +327,31 @@ def restore_backup(
                 with bundle.open(member) as source, target.open("wb") as destination:
                     shutil.copyfileobj(source, destination, 1024 * 1024)
 
-        restored_db = extract_root / DATABASE_NAME
-        conn = sqlite3.connect(str(restored_db))
-        try:
-            integrity = conn.execute("PRAGMA integrity_check;").fetchone()
-            if not integrity or str(integrity[0]).lower() != "ok":
-                raise BackupError("Restored database failed its integrity check.")
-        finally:
-            conn.close()
+        collections = _load_snapshot(extract_root / DATABASE_NAME)
 
-        database.parent.mkdir(parents=True, exist_ok=True)
-        if database.exists():
-            shutil.copy2(database, database.with_name(database.name + ".pre-restore"))
-        shutil.copy2(restored_db, database)
-        for suffix in ("-wal", "-shm"):
-            Path(str(database) + suffix).unlink(missing_ok=True)
+        if has_existing_db:
+            pre_restore_dir = Path(
+                backup_dir or settings.BACKUP_DIR
+            ).expanduser().resolve()
+            pre_restore_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            pre_restore_db_path = pre_restore_dir / f"pre-restore-{stamp}.json"
+            counter = 1
+            while pre_restore_db_path.exists():
+                pre_restore_db_path = pre_restore_dir / f"pre-restore-{stamp}-{counter}.json"
+                counter += 1
+            _snapshot_database(database, pre_restore_db_path)
+
+        # Replace every collection with the snapshot contents, then restore
+        # indexes and synchronise the id counters.
+        for name in list(database.list_collection_names()):
+            database[name].drop()
+        for name, docs in collections.items():
+            if docs:
+                database[name].insert_many(docs, ordered=True)
+            else:
+                database.create_collection(name)
+        init_schema(target_db)
 
         restored_uploads = extract_root / "uploads"
         # A restore must reproduce the snapshot exactly. Preserve the previous
@@ -286,13 +365,16 @@ def restore_backup(
         uploads.mkdir(parents=True, exist_ok=True)
         if restored_uploads.is_dir():
             shutil.copytree(restored_uploads, uploads, dirs_exist_ok=True)
-    return {
+    result = {
         "restored": True,
         "created_at": manifest.get("created_at"),
         "archive": str(archive),
-        "database": str(database),
+        "database": target_db,
         "uploads": str(uploads),
     }
+    if pre_restore_db_path is not None:
+        result["pre_restore_database"] = str(pre_restore_db_path)
+    return result
 
 
 def list_backups(*, backup_dir: Path | None = None) -> list[dict]:

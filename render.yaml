@@ -1,7 +1,7 @@
 # Render Blueprint for the VEMU AI&ML platform (native runtimes, no Docker).
 #
 # Two services:
-#   - vemu-aiml-api  FastAPI backend with a persistent disk (SQLite + uploads)
+#   - vemu-aiml-api  FastAPI backend + MongoDB Atlas (uploads/backups on disk)
 #   - vemu-aiml-web  React/Vite static site (CDN)
 #
 # The API service disables coding execution because Render's native runtime
@@ -32,8 +32,12 @@ services:
       # per-IP rate limiting and login lockouts.
       - key: TRUST_PROXY_HEADERS
         value: "true"
-      - key: SQLITE_PATH
-        value: /var/data/vemu_aiml.db
+      # MongoDB Atlas connection string. Set it in the Render Dashboard (it is
+      # a secret, so it is not stored in this blueprint).
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: vemu_aiml
       - key: UPLOAD_DIR
         value: /var/data/uploads
       # Browser origin of the static site. Add custom domains here too.
