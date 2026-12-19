@@ -302,10 +302,17 @@ def _posix_preexec(time_limit_sec: float, memory_limit_mb: int, is_java: bool):
                 resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
             except (ValueError, OSError):
                 pass
-        try:
-            resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
-        except (ValueError, OSError):
-            pass
+        # RLIMIT_NPROC counts every thread of the real UID on Linux, not just
+        # processes. The JVM creates GC/JIT threads during startup, so a low
+        # cap makes Java fail whenever the host user already has a few dozen
+        # threads. The development process runner relies on the wall-clock
+        # timeout and process-group kill for Java; the Docker sandbox enforces
+        # a cgroup pids limit in production.
+        if not is_java:
+            try:
+                resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+            except (ValueError, OSError):
+                pass
         # Best effort: no new privileges on Linux.
         try:
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -979,7 +986,13 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
             if backend == "docker":
                 compile_cmd = ["javac", "Main.java"]
                 run_cmd = [
-                    "java", f"-Xmx{req.memory_limit_mb}m", "-cp", ".", "Main"
+                    "java",
+                    f"-Xmx{req.memory_limit_mb}m",
+                    "-XX:ActiveProcessorCount=1",
+                    "-XX:+UseSerialGC",
+                    "-cp",
+                    ".",
+                    "Main",
                 ]
             else:
                 compile_cmd = [tool, str(src)]
@@ -987,6 +1000,8 @@ def execute_submission_isolated(req: ExecutionRequest) -> dict[str, Any]:
                 run_cmd = [
                     java_bin,
                     f"-Xmx{req.memory_limit_mb}m",
+                    "-XX:ActiveProcessorCount=1",
+                    "-XX:+UseSerialGC",
                     "-cp",
                     tmpdir,
                     "Main",
